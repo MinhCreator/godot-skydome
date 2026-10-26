@@ -65,12 +65,20 @@ in the project settings (`gnd_skydome/...`, with `apply_project_settings` on):
 * `clouds_ground_shadows` - the shadows on the ground
 * `sunshafts_enabled`
 
-A whole 2560x1440 frame of sky with half of it cloudy, on an RTX 5050 Laptop:
+A whole 2560x1440 frame of sky with half of it cloudy, on an RTX 5050 Laptop, with the default
+`clouds_softness` of 0.12:
 
 | Settings | GPU time |
 |---|---|
-| defaults (volumetric, full resolution, 128 steps, detailed lighting) | 28.7 ms |
-| `clouds_half_resolution` | 7.5 ms |
-| `clouds_half_resolution`, `clouds_max_steps` 48, no `clouds_detailed_lighting` | 2.3 ms |
+| defaults (volumetric, full resolution, 128 steps, detailed lighting) | 11.9 ms |
+| `clouds_max_steps` 64 | 7.0 ms |
+| `clouds_max_steps` 32 | 4.4 ms |
+| `clouds_max_steps` 32, no `clouds_detailed_lighting` | 3.0 ms |
+| `clouds_half_resolution` | 3.5 ms |
+| `clouds_half_resolution`, `clouds_max_steps` 32 | 1.9 ms |
+| `clouds_half_resolution`, `clouds_max_steps` 32, no `clouds_detailed_lighting` | 1.5 ms |
 | `clouds_volumetric` off | 1.4 ms |
-| `clouds_volumetric` off, `clouds_half_resolution` | 1.0 ms |
+| `clouds_volumetric` off, `clouds_half_resolution` | 0.9 ms |
+
+A softer `clouds_softness` lets the rays further into the clouds before they stop, and costs more:
+0.3 - 20 ms, 0.55 - 29 ms at the defaults.
