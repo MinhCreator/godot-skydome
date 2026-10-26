@@ -292,12 +292,15 @@ vec3 cloud_flash_light(float density, float weather) {
 const float CUMULUS_PUFF_HEIGHT = 0.4;
 // the coarsest puffs come four to a detail tile; this many tiles to one of cloud_detail_scale
 const float CUMULUS_DETAIL_CELLS = 2.5;
+const float CUMULUS_EXTINCTION = 12.5;
 const int CUMULUS_MIN_STEPS = 24;
 const int CUMULUS_MAX_STEPS = 128;
 
 struct CumulusSample {
 	float density;
 	float puffs;
+	// not even near a heap: the ray can take a longer step
+	bool outside;
 };
 
 // The height above the observer of a point dist along dir, over the curved Earth
@@ -323,12 +326,14 @@ CumulusSample cumulus_density(vec3 p, vec2 uv, vec2 weather_uv, float height, fl
 	CumulusSample s;
 	s.density = 0.0;
 	s.puffs = 0.0;
+	s.outside = true;
 	vec4 noise;
 	float top = cumulus_top(uv, weather_uv, lod, noise);
 	// the puffs below raise it by up to half this much
 	if (top <= 0.0 || top + CUMULUS_PUFF_HEIGHT * 0.5 <= height) {
 		return s;
 	}
+	s.outside = false;
 	// The puffs, in 3D: they rise through the cloud as it billows
 	float detail_km = cloud_cumulus_scale / max(cloud_detail_scale, 0.1) / CUMULUS_DETAIL_CELLS;
 	vec3 detail_p = (p - vec3(0.0, cloud_evolution_time * CLOUD_BILLOW_RATE * detail_km * 0.15, 0.0)) / detail_km
@@ -342,7 +347,10 @@ CumulusSample cumulus_density(vec3 p, vec2 uv, vec2 weather_uv, float height, fl
 	// The base is flat only roughly: it curls up towards the rim, sags under the puffs and fades
 	// in over a stretch, not cut off along the bottom of the slab
 	float bottom = 0.05 + 0.25 * (1.0 - top) * (1.0 - top) + (0.6 - s.puffs) * 0.12;
-	float shape = saturate((surface - height) / 0.1) * smoothstep(bottom, bottom + 0.12, height);
+	// cloud_softness widens the fading edge only: the core stays as dense, so a softer cloud is no
+	// more see-through inside (which let the rays run through all of it, 2.5x the cost at 0.55)
+	float edge = clamp(cloud_softness * 0.8, 0.03, 0.5);
+	float shape = saturate((surface - height) / edge) * smoothstep(bottom, bottom + 0.12, height);
 	float erode = (1.0 - mix(detail.g, detail.b, height)) * erosion * mix(0.4, 0.8, height);
 	s.density = remap_saturate(shape, erode, 1.0);
 	return s;
@@ -375,8 +383,8 @@ vec4 cumulus_layer(vec3 dir, CloudLight light, out float dist) {
 	vec2 wind = cloud_wind_offset_km(1.0);
 	vec2 weather_wind = cloud_wind_offset_km(0.6);
 	float erosion = mix(0.7, 0.4, storm);
-	// a cloud stops the light the faster the crisper its edges are meant to be (per kilometre)
-	float extinction = 1.5 / max(cloud_softness, 0.02);
+	// how fast a cloud stops the light, per kilometre
+	float extinction = CUMULUS_EXTINCTION;
 	float light_extinction = extinction * cloud_absorption * 0.5;
 
 	float cos_theta = dot(dir, light.dir);
@@ -394,7 +402,7 @@ vec4 cumulus_layer(vec3 dir, CloudLight light, out float dist) {
 	vec3 color = vec3(0.0);
 	float weighted_dist = 0.0;
 	float weight = 0.0;
-	for (int i = 0; i < steps; i++) {
+	for (int i = 0; i < steps && t < end; i++) {
 		float height = (cloud_point_height(dir, t) - base) / thickness;
 		vec2 p = dir.xz * t;
 		vec2 uv = (p - wind) / scale;
@@ -412,7 +420,8 @@ vec4 cumulus_layer(vec3 dir, CloudLight light, out float dist) {
 				vec2 light_uv = (lp.xz - wind) / scale;
 				vec2 light_weather_uv = (lp.xz - weather_wind) / (scale * 6.7) + vec2(0.37, 0.11);
 				float light_density;
-				if (j <= 3 && cloud_detailed_lighting) {
+				// deep in the cloud, where little of the light gets out to the eye, the cheap way
+				if (j <= 3 && cloud_detailed_lighting && transmittance > 0.3) {
 					light_density = cumulus_density(lp, light_uv, light_weather_uv, light_height, lod + 0.5, footprint * 1.5, erosion).density;
 				} else {
 					vec4 noise;
@@ -443,7 +452,8 @@ vec4 cumulus_layer(vec3 dir, CloudLight light, out float dist) {
 				break;
 			}
 		}
-		t += step_length;
+		// across the empty sky between the heaps in strides, and back to short steps near one
+		t += s.outside ? step_length * 2.0 : step_length;
 	}
 	float alpha = 1.0 - transmittance;
 	if (weight > 0.0) {
