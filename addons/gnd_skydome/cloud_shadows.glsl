@@ -22,7 +22,7 @@ layout(set = 0, binding = 3, std140) uniform Params {
 } params;
 
 // as in the sky shader
-const float CLOUD_WIND_KM = 0.08;
+const float CLOUD_WIND_KM = 0.03;
 
 float saturate(float value) { return clamp(value, 0.0, 1.0); }
 
@@ -34,11 +34,11 @@ vec2 wind_offset_km(float speed) {
 	return params.wind.xy * params.wind.z * CLOUD_WIND_KM * speed;
 }
 
-// cumulus_top() of the sky shader, blurred a little further: the height (0 - 1 of the slab) the
-// heap over the point reaches
+// cumulus_top() of the sky shader: the height (0 - 1 of the slab) the heap over the point reaches.
+// A coarser mip drew the shadows as polygons: its texels, 300 m across, interpolated linearly.
 float cumulus_top(vec2 p, float scale) {
 	float storm = params.amounts.z;
-	float billow = textureLod(cloud_noise, (p - wind_offset_km(1.0)) / scale, 4.0).r;
+	float billow = textureLod(cloud_noise, (p - wind_offset_km(1.0)) / scale, 1.5).r;
 	float weather = textureLod(cloud_noise, (p - wind_offset_km(0.6)) / (scale * 6.7) + vec2(0.37, 0.11), 1.5).b;
 	float coverage = saturate(params.amounts.x * mix(0.45, 1.5, weather) + storm * 0.15);
 	float rise = remap_saturate(billow, 1.0 - coverage, 1.0 - coverage + mix(0.45, 0.25, storm));
@@ -84,7 +84,10 @@ void main() {
 	vec2 ground_km = world.xz / 1000.0;
 	float above_km = world.y / 1000.0;
 	vec2 towards_sun = sun.xz / sun.y;
-	float extinction = 1.5 / max(params.layers.z, 0.02) * params.layers.w * 0.5;
+	// thinner than the clouds themselves (12.5 per km), or every shadow is black to its very edge;
+	// the softness widens the edge, as it does the clouds'
+	float extinction = 3.0 * params.layers.w * 0.5;
+	float edge = 0.25 + params.layers.z;
 	float od = 0.0;
 
 	if (params.amounts.x > 0.001 || storm > 0.001) {
@@ -96,7 +99,7 @@ void main() {
 		for (int i = 0; i < 4; i++) {
 			float height = (float(i) + 0.5) * 0.25;
 			vec2 p = ground_km + towards_sun * (base + height * thickness - above_km);
-			od += saturate((cumulus_top(p, scale) - height) / 0.15) * run_km;
+			od += saturate((cumulus_top(p, scale) - height) / edge) * run_km;
 		}
 	}
 	if (params.amounts.y > 0.001) {

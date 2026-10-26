@@ -7,6 +7,10 @@ signal day_changed(day: int)
 
 const SUN_SHAFTS_EFFECT_SCRIPT = preload("SunShaftsCompositorEffect.gd")
 const CLOUD_SHADOWS_EFFECT_SCRIPT = preload("CloudShadowsCompositorEffect.gd")
+## A change of the time too small to ease into (about a millisecond). It was 0.0001 h - a third of a
+## second - so a clock pushed in real time at a few updates a second jumped straight to each one and
+## the clouds and their shadows moved in steps.
+const TIME_EPSILON_HOURS := 0.0000003
 const FILMIC_SKY_SHADER := preload("res://addons/gnd_skydome/filmic_procedural_sky.gdshader")
 const FILMIC_SKY_HALF_RES_SHADER := preload("res://addons/gnd_skydome/filmic_procedural_sky_half_res.gdshader")
 const CLOUD_NOISE_TEXTURE := preload("res://addons/gnd_skydome/cloud_noise.png")
@@ -1208,7 +1212,7 @@ func _request_time_update(snap: bool = false) -> void:
     if same_day_wrap:
         var wrapped_target_time := _rendered_time + _get_wrapped_time_delta(_rendered_time, time_of_day)
         var wrapped_delta := wrapped_target_time - _rendered_time
-        if absf(wrapped_delta) <= 0.0001:
+        if absf(wrapped_delta) <= TIME_EPSILON_HOURS:
             _stop_time_transition()
             _apply_wrapped_time_of_day(wrapped_target_time)
             return
@@ -1219,7 +1223,7 @@ func _request_time_update(snap: bool = false) -> void:
         return
 
     var total_delta := target_hours - current_hours
-    if absf(total_delta) <= 0.0001:
+    if absf(total_delta) <= TIME_EPSILON_HOURS:
         _stop_time_transition()
         _apply_total_hours(target_hours)
         return
@@ -1241,14 +1245,14 @@ func _advance_time_transition(delta: float) -> void:
     if _time_transition_wrapped:
         var next_unwrapped_time := move_toward(_rendered_time, _time_transition_target_unwrapped_time, step)
         _apply_wrapped_time_of_day(next_unwrapped_time)
-        if absf(next_unwrapped_time - _time_transition_target_unwrapped_time) <= 0.0001:
+        if absf(next_unwrapped_time - _time_transition_target_unwrapped_time) <= TIME_EPSILON_HOURS:
             _stop_time_transition()
         return
 
     var current_hours := float(_rendered_day) * 24.0 + _rendered_time
     var next_total_hours := move_toward(current_hours, _time_transition_target_total_hours, step)
     _apply_total_hours(next_total_hours)
-    if absf(next_total_hours - _time_transition_target_total_hours) <= 0.0001:
+    if absf(next_total_hours - _time_transition_target_total_hours) <= TIME_EPSILON_HOURS:
         _stop_time_transition()
 
 
