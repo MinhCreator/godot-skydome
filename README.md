@@ -64,3 +64,13 @@ in the project settings (`gnd_skydome/...`, with `apply_project_settings` on):
 * `clouds_detailed_lighting` - the puffs shade each other; off, only the heaps do
 * `clouds_ground_shadows` - the shadows on the ground
 * `sunshafts_enabled`
+
+A whole 2560x1440 frame of sky with half of it cloudy, on an RTX 5050 Laptop:
+
+| Settings | GPU time |
+|---|---|
+| defaults (volumetric, full resolution, 128 steps, detailed lighting) | 28.7 ms |
+| `clouds_half_resolution` | 7.5 ms |
+| `clouds_half_resolution`, `clouds_max_steps` 48, no `clouds_detailed_lighting` | 2.3 ms |
+| `clouds_volumetric` off | 1.4 ms |
+| `clouds_volumetric` off, `clouds_half_resolution` | 1.0 ms |
