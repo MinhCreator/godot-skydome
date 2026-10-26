@@ -11,8 +11,11 @@ const CLOUD_SHADOWS_EFFECT_SCRIPT = preload("CloudShadowsCompositorEffect.gd")
 ## second - so a clock pushed in real time at a few updates a second jumped straight to each one and
 ## the clouds and their shadows moved in steps.
 const TIME_EPSILON_HOURS := 0.0000003
-## World seconds the clouds take to turn most of the way into a new wind direction
+## World seconds the clouds take to turn most of the way into a new wind direction, or to take up a
+## new wind speed
 const CLOUD_WIND_TURN_SECONDS := 120.0
+## A turn left smaller than this (0.01 degree) is made at once
+const CLOUD_WIND_SNAP_ANGLE := 0.000175
 const FILMIC_SKY_SHADER := preload("res://addons/gnd_skydome/filmic_procedural_sky.gdshader")
 const FILMIC_SKY_HALF_RES_SHADER := preload("res://addons/gnd_skydome/filmic_procedural_sky_half_res.gdshader")
 const CLOUD_NOISE_TEXTURE := preload("res://addons/gnd_skydome/cloud_noise.png")
@@ -43,6 +46,11 @@ var _last_cloud_total_hours: float = 0.0
 var _cloud_wind_offset: Vector2 = Vector2.ZERO
 ## The wind direction the clouds follow, turning towards clouds_wind_direction over a while
 var _cloud_wind_direction: Vector2 = Vector2.ZERO
+## The wind speed they drift at, following the gusts of clouds_wind_strength only slowly: the wind
+## up there is steadier than at the ground, and the gusts jerked the clouds along
+var _cloud_wind_speed: float = -1.0
+## How far they have drifted along their way, however it turned (the cirrus strands slide along it)
+var _cloud_wind_travel: float = 0.0
 var _cloud_evolution_time: float = 0.0
 var _sky_material: ShaderMaterial
 var _compositor_effect: SunShaftsCompositorEffect
@@ -1140,6 +1148,7 @@ func _sync_sky_shader_params() -> void:
 
     _sky_material.set_shader_parameter("cloud_time", _get_cloud_time_value())
     _sky_material.set_shader_parameter("cloud_wind_offset", _cloud_wind_offset)
+    _sky_material.set_shader_parameter("cloud_wind_travel", _cloud_wind_travel)
     _sky_material.set_shader_parameter("cloud_evolution_time", _cloud_evolution_time)
     _apply_cloud_wind_params()
     _apply_cloud_types()
@@ -1182,17 +1191,26 @@ func _preview_clouds(delta: float) -> void:
 ## the wind's
 func _advance_cloud_motion(world_seconds: float) -> void:
     var target := _get_cloud_wind_direction()
-    if _cloud_wind_direction == Vector2.ZERO:
+    var easing := 1.0 - exp(-absf(world_seconds) / CLOUD_WIND_TURN_SECONDS)
+    # an easing that never arrives kept turning them by a hair for ever
+    if _cloud_wind_direction == Vector2.ZERO or absf(_cloud_wind_direction.angle_to(target)) < CLOUD_WIND_SNAP_ANGLE:
         _cloud_wind_direction = target
     else:
-        var turn := 1.0 - exp(-absf(world_seconds) / CLOUD_WIND_TURN_SECONDS)
-        _cloud_wind_direction = _cloud_wind_direction.slerp(target, turn).normalized()
-    _cloud_wind_offset += _cloud_wind_direction * world_seconds * _get_cloud_wind_speed() * clouds_motion_scale
+        _cloud_wind_direction = _cloud_wind_direction.slerp(target, easing).normalized()
+    var target_speed := _get_cloud_wind_speed()
+    if _cloud_wind_speed < 0.0:
+        _cloud_wind_speed = target_speed
+    else:
+        _cloud_wind_speed = lerpf(_cloud_wind_speed, target_speed, easing)
+    var travel := world_seconds * _cloud_wind_speed * clouds_motion_scale
+    _cloud_wind_offset += _cloud_wind_direction * travel
+    _cloud_wind_travel += travel
     _cloud_evolution_time += world_seconds * clouds_evolution_speed
 
 
 func _push_cloud_motion() -> void:
     _set_shader_param("cloud_wind_offset", _cloud_wind_offset)
+    _set_shader_param("cloud_wind_travel", _cloud_wind_travel)
     _set_shader_param("cloud_wind_direction", _get_cloud_drift_direction())
     _set_shader_param("cloud_evolution_time", _cloud_evolution_time)
 

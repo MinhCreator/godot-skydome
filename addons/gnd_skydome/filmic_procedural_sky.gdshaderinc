@@ -130,6 +130,8 @@ uniform float cloud_time = 0.0;
 // the direction the clouds drift in, and how far they have drifted (Skydome.gd sums it up)
 uniform vec2 cloud_wind_direction = vec2(0.8, 0.3);
 uniform vec2 cloud_wind_offset = vec2(0.0);
+// how far they have drifted along their way, however it turned
+uniform float cloud_wind_travel = 0.0;
 uniform float cloud_evolution_time = 0.0;
 // The camera's place in the world, so the clouds stay over the ground instead of following it (and
 // the shadows they cast on it line up with them)
@@ -583,10 +585,20 @@ vec4 stratus_layer(vec3 dir, CloudLight light, out float dist) {
 vec4 cirrus_layer(vec3 dir, CloudLight light, out float dist) {
 	dist = cloud_layer_distance(dir, cloud_cirrus_altitude);
 	vec2 p = dir.xz * dist - cloud_wind_offset_km(2.0);
+	// The strands lie along the wind and slide along themselves. Turned about the observer, not
+	// about the point the drift started from: turning tens of kilometres of drift with the wind
+	// swept them across the sky whenever it veered.
 	vec2 along = cloud_wind_direction;
-	vec2 q = vec2(dot(p, along), dot(p, vec2(-along.y, along.x)));
-	float fibres = texture(cloud_noise, vec2(q.x / (cloud_cirrus_scale * 5.0), q.y / cloud_cirrus_scale)).a;
-	fibres = pow(1.0 - abs(fibres * 2.0 - 1.0), 3.0);
+	vec2 local = dir.xz * dist + cloud_origin_km;
+	vec2 q = vec2(dot(local, along), dot(local, vec2(-along.y, along.x)));
+	q.x -= cloud_wind_travel * CLOUD_WIND_KM * 2.0;
+	vec2 fibre_uv = vec2(q.x / (cloud_cirrus_scale * 5.0), q.y / cloud_cirrus_scale);
+	float fibres = texture(cloud_noise, fibre_uv).a;
+	// sharp strands where a pixel spans little of them, a soft veil where it spans a lot (towards the
+	// horizon), or they shimmered as they moved
+	float across = fwidth(fibre_uv.y) * 512.0;
+	float sharpness = mix(3.0, 1.0, saturate(across * 0.5));
+	fibres = mix(pow(1.0 - abs(fibres * 2.0 - 1.0), sharpness), 0.4, saturate(across * 0.25 - 0.25));
 	float patches = texture(cloud_noise, p / (cloud_cirrus_scale * 2.7) + vec2(0.61, 0.23)).b;
 	float density = fibres * remap_saturate(patches, 1.0 - cloud_cirrus, 1.0 - cloud_cirrus * 0.4);
 	float glow = pow(saturate(dot(dir, light.dir)), 8.0) * cloud_forward_scatter * 1.5;
