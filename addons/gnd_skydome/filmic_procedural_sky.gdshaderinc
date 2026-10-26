@@ -214,9 +214,10 @@ vec3 get_fast_rainbow_color(float angle_deg, float center_deg, float width_deg) 
 // darker base instead of one flat colour.
 
 const float CLOUD_EARTH_RADIUS_KM = 6371.0;
-// Kilometres the clouds drift per unit of cloud_wind_offset: wind strength 1 is about 3.6 m/s.
-// Weather systems pass a few units, more in rain, which at 10 m/s a unit raced the clouds along.
-const float CLOUD_WIND_KM = 0.03;
+// Kilometres the clouds drift per unit of cloud_wind_offset (clouds_wind_strength, the wind at the
+// ground in m/s, times clouds_motion_scale 0.12 a second): up where they are the wind blows half as
+// strong again, so a metre a second at the ground drifts them at 1.5
+const float CLOUD_WIND_KM = 0.0125;
 // Billow cycles per unit of cloud_evolution_time, and how far (in puffs) one cycle rolls them
 const float CLOUD_BILLOW_RATE = 0.25;
 const float CLOUD_BILLOW_TRAVEL = 0.12;

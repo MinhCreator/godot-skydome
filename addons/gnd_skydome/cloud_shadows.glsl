@@ -22,7 +22,7 @@ layout(set = 0, binding = 3, std140) uniform Params {
 } params;
 
 // as in the sky shader
-const float CLOUD_WIND_KM = 0.03;
+const float CLOUD_WIND_KM = 0.0125;
 
 float saturate(float value) { return clamp(value, 0.0, 1.0); }
 

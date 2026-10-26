@@ -443,6 +443,7 @@ func _success(x):
     set(v):
         clouds_wind_direction = v
         _update_cloud_wind()
+## The wind's speed at the ground, in metres a second; the clouds drift at half as much again
 @export var clouds_wind_strength: float = 1.0:
     set(v):
         clouds_wind_strength = maxf(v, 0.0)
