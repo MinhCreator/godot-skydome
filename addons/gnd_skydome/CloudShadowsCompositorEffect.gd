@@ -26,20 +26,14 @@ var layers: Vector4 = Vector4(1.5, 0.9, 0.12, 1.6):
         _mutex.unlock()
     get:
         return _layers
-var wind_direction: Vector2 = Vector2(1.0, 0.0):
+## How far the wind has carried the clouds (Skydome's cloud_wind_offset)
+var wind_offset: Vector2 = Vector2.ZERO:
     set(value):
         _mutex.lock()
-        _wind_direction = value
+        _wind_offset = value
         _mutex.unlock()
     get:
-        return _wind_direction
-var motion_time: float = 0.0:
-    set(value):
-        _mutex.lock()
-        _motion_time = value
-        _mutex.unlock()
-    get:
-        return _motion_time
+        return _wind_offset
 ## Towards the sun
 var sun_direction: Vector3 = Vector3.UP:
     set(value):
@@ -67,8 +61,7 @@ var debug_world_position: bool = false:
 
 var _amounts: Vector4 = Vector4.ZERO
 var _layers: Vector4 = Vector4(1.5, 0.9, 0.12, 1.6)
-var _wind_direction: Vector2 = Vector2(1.0, 0.0)
-var _motion_time: float = 0.0
+var _wind_offset: Vector2 = Vector2.ZERO
 var _sun_direction: Vector3 = Vector3.UP
 var _strength: float = 0.0
 var _debug_world_position: bool = false
@@ -132,8 +125,7 @@ func _render_callback(callback_type: int, render_data: RenderData) -> void:
     _mutex.lock()
     var amounts_value := _amounts
     var layers_value := _layers
-    var wind_value := _wind_direction
-    var motion_value := _motion_time
+    var wind_value := _wind_offset
     var sun_value := _sun_direction
     var strength_value := _strength
     var debug_value := _debug_world_position
@@ -162,7 +154,7 @@ func _render_callback(callback_type: int, render_data: RenderData) -> void:
     params.append_array([sun_value.x, sun_value.y, sun_value.z, strength_value])
     params.append_array([amounts_value.x, amounts_value.y, amounts_value.z, amounts_value.w])
     params.append_array([layers_value.x, layers_value.y, layers_value.z, layers_value.w])
-    params.append_array([wind_value.x, wind_value.y, motion_value, 1.0 if debug_value else 0.0])
+    params.append_array([wind_value.x, wind_value.y, 0.0, 1.0 if debug_value else 0.0])
     rd.buffer_update(params_buffer, 0, PARAMS_SIZE, params.to_byte_array())
 
     var x_groups: int = ceili(float(size.x) / WORKGROUP_SIZE)

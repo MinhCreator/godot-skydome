@@ -11,6 +11,8 @@ const CLOUD_SHADOWS_EFFECT_SCRIPT = preload("CloudShadowsCompositorEffect.gd")
 ## second - so a clock pushed in real time at a few updates a second jumped straight to each one and
 ## the clouds and their shadows moved in steps.
 const TIME_EPSILON_HOURS := 0.0000003
+## World seconds the clouds take to turn most of the way into a new wind direction
+const CLOUD_WIND_TURN_SECONDS := 120.0
 const FILMIC_SKY_SHADER := preload("res://addons/gnd_skydome/filmic_procedural_sky.gdshader")
 const FILMIC_SKY_HALF_RES_SHADER := preload("res://addons/gnd_skydome/filmic_procedural_sky_half_res.gdshader")
 const CLOUD_NOISE_TEXTURE := preload("res://addons/gnd_skydome/cloud_noise.png")
@@ -36,7 +38,11 @@ var _time_transition_target_total_hours: float = 0.0
 var _time_transition_target_unwrapped_time: float = 0.0
 var _time_transition_speed_hours_per_second: float = 0.0
 var _last_cloud_total_hours: float = 0.0
-var _cloud_motion_time: float = 0.0
+## How far the wind has carried the clouds, summed step by step: a direction times the whole time
+## gone by swung them all kilometres away whenever the wind turned
+var _cloud_wind_offset: Vector2 = Vector2.ZERO
+## The wind direction the clouds follow, turning towards clouds_wind_direction over a while
+var _cloud_wind_direction: Vector2 = Vector2.ZERO
 var _cloud_evolution_time: float = 0.0
 var _sky_material: ShaderMaterial
 var _compositor_effect: SunShaftsCompositorEffect
@@ -1133,7 +1139,7 @@ func _sync_sky_shader_params() -> void:
     _sky_material.set_shader_parameter("sun_cloud_occlusion", clouds_sun_occlusion)
 
     _sky_material.set_shader_parameter("cloud_time", _get_cloud_time_value())
-    _sky_material.set_shader_parameter("cloud_motion_time", _cloud_motion_time)
+    _sky_material.set_shader_parameter("cloud_wind_offset", _cloud_wind_offset)
     _sky_material.set_shader_parameter("cloud_evolution_time", _cloud_evolution_time)
     _apply_cloud_wind_params()
     _apply_cloud_types()
@@ -1148,8 +1154,7 @@ func _get_rendered_total_hours() -> float:
 
 func _reset_cloud_time_tracking() -> void:
     _last_cloud_total_hours = _get_rendered_total_hours()
-    _set_shader_param("cloud_motion_time", _cloud_motion_time)
-    _set_shader_param("cloud_evolution_time", _cloud_evolution_time)
+    _push_cloud_motion()
 
 
 func _update_cloud_time(current_total_hours: float = INF) -> void:
@@ -1160,22 +1165,40 @@ func _update_cloud_time(current_total_hours: float = INF) -> void:
     var delta_world_seconds := delta_hours * 3600.0
 
     if absf(delta_world_seconds) > 0.0001:
-        _cloud_motion_time += delta_world_seconds * _get_cloud_wind_speed() * clouds_motion_scale
-        _cloud_evolution_time += delta_world_seconds * clouds_evolution_speed
+        _advance_cloud_motion(delta_world_seconds)
 
     _set_shader_param("cloud_time", _get_cloud_time_value())
-    _set_shader_param("cloud_motion_time", _cloud_motion_time)
-    _set_shader_param("cloud_evolution_time", _cloud_evolution_time)
+    _push_cloud_motion()
 
 
 func _preview_clouds(delta: float) -> void:
     if not clouds_preview_in_editor or not Engine.is_editor_hint() or not _is_ready:
         return
-    var world_seconds := delta * clouds_preview_time_scale
-    _cloud_motion_time += world_seconds * _get_cloud_wind_speed() * clouds_motion_scale
+    _advance_cloud_motion(delta * clouds_preview_time_scale)
+    _push_cloud_motion()
+
+
+## The clouds drift on and billow over world_seconds, the direction they drift in turning towards
+## the wind's
+func _advance_cloud_motion(world_seconds: float) -> void:
+    var target := _get_cloud_wind_direction()
+    if _cloud_wind_direction == Vector2.ZERO:
+        _cloud_wind_direction = target
+    else:
+        var turn := 1.0 - exp(-absf(world_seconds) / CLOUD_WIND_TURN_SECONDS)
+        _cloud_wind_direction = _cloud_wind_direction.slerp(target, turn).normalized()
+    _cloud_wind_offset += _cloud_wind_direction * world_seconds * _get_cloud_wind_speed() * clouds_motion_scale
     _cloud_evolution_time += world_seconds * clouds_evolution_speed
-    _set_shader_param("cloud_motion_time", _cloud_motion_time)
+
+
+func _push_cloud_motion() -> void:
+    _set_shader_param("cloud_wind_offset", _cloud_wind_offset)
+    _set_shader_param("cloud_wind_direction", _get_cloud_drift_direction())
     _set_shader_param("cloud_evolution_time", _cloud_evolution_time)
+
+
+func _get_cloud_drift_direction() -> Vector2:
+    return _cloud_wind_direction if _cloud_wind_direction != Vector2.ZERO else _get_cloud_wind_direction()
 
 
 func _get_cloud_wind_speed() -> float:
@@ -1189,7 +1212,7 @@ func _get_cloud_wind_direction() -> Vector2:
 
 
 func _apply_cloud_wind_params() -> void:
-    _sky_material.set_shader_parameter("cloud_wind_direction", _get_cloud_wind_direction())
+    _sky_material.set_shader_parameter("cloud_wind_direction", _get_cloud_drift_direction())
 
 
 func _update_cloud_wind() -> void:
@@ -1627,10 +1650,7 @@ func _process_cloud_shadows() -> void:
     _cloud_shadows_effect.amounts = Vector4(types.x, types.y, clouds_storminess, clouds_cumulus_scale)
     _cloud_shadows_effect.layers = Vector4(
         clouds_cumulus_altitude, clouds_stratus_altitude, clouds_softness, clouds_absorption)
-    var wind_direction: Variant = _sky_material.get_shader_parameter("cloud_wind_direction")
-    if wind_direction is Vector2:
-        _cloud_shadows_effect.wind_direction = wind_direction
-    _cloud_shadows_effect.motion_time = _cloud_motion_time
+    _cloud_shadows_effect.wind_offset = _cloud_wind_offset
     var strength := 0.0
     if _light:
         var sun_direction := _light.global_transform.basis.z.normalized()

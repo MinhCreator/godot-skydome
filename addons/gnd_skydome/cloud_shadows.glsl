@@ -18,7 +18,7 @@ layout(set = 0, binding = 3, std140) uniform Params {
 	vec4 sun;          // xyz: direction towards the sun, w: how dark a full shadow is (0 - 1)
 	vec4 amounts;      // x: cumulus, y: stratus, z: storminess, w: cumulus scale (km)
 	vec4 layers;       // x: cumulus altitude, y: stratus altitude (km), z: softness, w: absorption
-	vec4 wind;         // xy: direction, z: motion time, w: debug
+	vec4 wind;         // xy: how far the wind has carried the clouds, w: debug
 } params;
 
 // as in the sky shader
@@ -31,7 +31,7 @@ float remap_saturate(float value, float low, float high) {
 }
 
 vec2 wind_offset_km(float speed) {
-	return params.wind.xy * params.wind.z * CLOUD_WIND_KM * speed;
+	return params.wind.xy * CLOUD_WIND_KM * speed;
 }
 
 // cumulus_top() of the sky shader: the height (0 - 1 of the slab) the heap over the point reaches.
@@ -93,7 +93,7 @@ void main() {
 	if (params.amounts.x > 0.001 || storm > 0.001) {
 		float base = params.layers.x;
 		float thickness = 1.5 + storm * 4.5;
-		float scale = params.amounts.w * (1.0 + storm * 0.8);
+		float scale = params.amounts.w;
 		// the run of the light through the slab, at four heights
 		float run_km = thickness / sun.y * 0.25;
 		for (int i = 0; i < 4; i++) {

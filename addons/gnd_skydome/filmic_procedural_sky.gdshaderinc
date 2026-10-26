@@ -127,8 +127,9 @@ uniform float rendered_day_of_year = 180.0;
 uniform float rendered_time_of_day = 12.0;
 uniform float observer_latitude_deg = 21.0;
 uniform float cloud_time = 0.0;
+// the direction the clouds drift in, and how far they have drifted (Skydome.gd sums it up)
 uniform vec2 cloud_wind_direction = vec2(0.8, 0.3);
-uniform float cloud_motion_time = 0.0;
+uniform vec2 cloud_wind_offset = vec2(0.0);
 uniform float cloud_evolution_time = 0.0;
 // The camera's place in the world, so the clouds stay over the ground instead of following it (and
 // the shadows they cast on it line up with them)
@@ -211,7 +212,7 @@ vec3 get_fast_rainbow_color(float angle_deg, float center_deg, float width_deg) 
 // darker base instead of one flat colour.
 
 const float CLOUD_EARTH_RADIUS_KM = 6371.0;
-// Kilometres the clouds drift per unit of cloud_motion_time: wind strength 1 is about 3.6 m/s.
+// Kilometres the clouds drift per unit of cloud_wind_offset: wind strength 1 is about 3.6 m/s.
 // Weather systems pass a few units, more in rain, which at 10 m/s a unit raced the clouds along.
 const float CLOUD_WIND_KM = 0.03;
 // Billow cycles per unit of cloud_evolution_time, and how far (in puffs) one cycle rolls them
@@ -237,7 +238,7 @@ float remap_saturate(float value, float low, float high) {
 }
 
 vec2 cloud_wind_offset_km(float speed) {
-	return cloud_wind_direction * cloud_motion_time * CLOUD_WIND_KM * speed - cloud_origin_km;
+	return cloud_wind_offset * CLOUD_WIND_KM * speed - cloud_origin_km;
 }
 
 // The sun lights the clouds until it is a little below the horizon (a high cloud, raised by
@@ -368,7 +369,9 @@ vec4 cumulus_layer(vec3 dir, CloudLight light, out float dist) {
 	float base = cloud_cumulus_altitude;
 	// a cumulonimbus towers
 	float thickness = 1.5 + storm * 4.5;
-	float scale = cloud_cumulus_scale * (1.0 + storm * 0.8);
+	// not larger in a storm: scaling the noise slid every cloud, far ones by kilometres, as a storm
+	// came on; they grow where they are instead
+	float scale = cloud_cumulus_scale;
 	float start = cloud_layer_distance(dir, base);
 	// towards the horizon the ray runs through the slab for a hundred kilometres, the far end of it
 	// lost in the haze (and the further it went the more clouds it lit, 2.5x the cost at 80 km)
@@ -410,16 +413,18 @@ vec4 cumulus_layer(vec3 dir, CloudLight light, out float dist) {
 		vec2 weather_uv = (p - weather_wind) / (scale * 6.7) + vec2(0.37, 0.11);
 		float footprint = t * pixel_angle * grazing;
 		float lod = log2(footprint / scale * 512.0);
-		CumulusSample s = cumulus_density(vec3(p.x, height * thickness, p.y), uv, weather_uv, height, lod, footprint, erosion);
+		// the point in the clouds' own frame, which the wind carries along (the puffs with the heaps)
+		vec3 cloud_p = vec3(p.x - wind.x, height * thickness, p.y - wind.y);
+		CumulusSample s = cumulus_density(cloud_p, uv, weather_uv, height, lod, footprint, erosion);
 		if (s.density > 0.0) {
 			// Towards the light: the puffs close by, which shade each other, then the heaps further
 			// off, softened, or their shadows fall in straight creases
 			float od = s.density * 0.5;
 			for (int j = 1; j <= 5; j++) {
-				vec3 lp = vec3(p.x, height * thickness, p.y) + light_step * float(j * j);
+				vec3 lp = cloud_p + light_step * float(j * j);
 				float light_height = lp.y / thickness;
-				vec2 light_uv = (lp.xz - wind) / scale;
-				vec2 light_weather_uv = (lp.xz - weather_wind) / (scale * 6.7) + vec2(0.37, 0.11);
+				vec2 light_uv = lp.xz / scale;
+				vec2 light_weather_uv = (lp.xz + wind - weather_wind) / (scale * 6.7) + vec2(0.37, 0.11);
 				float light_density;
 				// deep in the cloud, where little of the light gets out to the eye, the cheap way
 				if (j <= 3 && cloud_detailed_lighting && transmittance > 0.3) {
@@ -469,7 +474,7 @@ vec4 cumulus_layer(vec3 dir, CloudLight light, out float dist) {
 vec4 cumulus_flat_layer(vec3 dir, CloudLight light, out float dist) {
 	float storm = cloud_storminess;
 	dist = cloud_layer_distance(dir, cloud_cumulus_altitude);
-	float scale = cloud_cumulus_scale * (1.0 + storm * 0.8);
+	float scale = cloud_cumulus_scale;
 	vec2 uv = (dir.xz * dist - cloud_wind_offset_km(1.0)) / scale;
 	vec2 uv_dx = dFdx(uv);
 	vec2 uv_dy = dFdy(uv);
