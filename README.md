@@ -10,7 +10,9 @@
 * day of the year
 * sun and moon discs
 * stars
-* clouds - cumulus, stratus and cirrus, billowing, lit through their own thickness
+* volumetric cumulus (raymarched: flat bases, cauliflower tops, puffs shading each other), a stratus
+  overcast and cirrus, billowing
+* cloud shadows on the ground (a compositor effect)
 * storm clouds (`clouds_storminess`) lit up by lightning (`lightning_flash`)
 * rainbow
 * atmosphere scattering
@@ -41,10 +43,23 @@
 * `clouds_storminess` - the clouds before and in a storm: towering cumulonimbus with dark bases,
   a heavy overcast, dimmer light
 * `clouds_auto_types` off - `clouds_cumulus`, `clouds_stratus` and `clouds_cirrus` set the amount
-  of each kind directly, e.g. from a weather system
-* `clouds_half_resolution` - draws the clouds at half the resolution: much cheaper, slightly softer
-  edges
+  of each kind directly, e.g. from a weather system. With it on they show what it picked, and
+  moving one of them in the editor turns it off
+* `clouds_ground_shadows` - the clouds cast shadows on the scene, `clouds_ground_shadow_strength`
+  how dark. The clouds stay over the ground as the camera moves, so the shadows line up with them
 * the clouds billow and drift as the time of day advances (`clouds_evolution_speed`,
-  `clouds_wind_*`)
-* `addons/gnd_skydome/cloud_noise.png` is baked by `tools/bake_cloud_noise.gd`:
-  `godot --headless --path demo -s res://addons/gnd_skydome/tools/bake_cloud_noise.gd`
+  `clouds_wind_*`); `clouds_preview_in_editor` plays them in the editor, where the time stands still
+* `addons/gnd_skydome/cloud_noise.png` (2D shapes) and `cloud_detail_noise.png` (3D puffs, imported
+  as a Texture3D) are baked by the scripts in `tools/`, e.g.
+  `godot --headless --path demo -s res://addons/gnd_skydome/tools/bake_cloud_detail_noise.gd`
+
+## Performance
+
+The cumulus are raymarched, which is most of the cost. The switches, in the Performance group and
+in the project settings (`gnd_skydome/...`, with `apply_project_settings` on):
+
+* `clouds_half_resolution` - the clouds at half the resolution
+* `clouds_max_steps` - the most steps through the cumulus (24 - 128): fewer is cheaper and grainier
+* `clouds_detailed_lighting` - the puffs shade each other; off, only the heaps do
+* `clouds_ground_shadows` - the shadows on the ground
+* `sunshafts_enabled`

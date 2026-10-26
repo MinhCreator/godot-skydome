@@ -6,6 +6,13 @@ class_name SkydomeSettings
 
 const PREFIX := "gnd_skydome/"
 const PROPERTIES: Array[StringName] = [
+    # performance
+    &"shader_high_quality_sky",
+    &"clouds_half_resolution",
+    &"clouds_max_steps",
+    &"clouds_detailed_lighting",
+    &"clouds_ground_shadows",
+    # look
     &"day_light_energy",
     &"shader_zenith_color",
     &"shader_horizon_height",
@@ -36,12 +43,20 @@ const PROPERTIES: Array[StringName] = [
 
 static func register() -> void:
     var skydome_script: Script = load("res://addons/gnd_skydome/Skydome.gd")
+    var hints := {}
+    for info in skydome_script.get_script_property_list():
+        hints[info["name"]] = info
     for property in PROPERTIES:
         var setting := PREFIX + property
         var default_value: Variant = skydome_script.get_property_default_value(property)
         if not ProjectSettings.has_setting(setting):
             ProjectSettings.set_setting(setting, default_value)
-        ProjectSettings.add_property_info({"name": setting, "type": typeof(default_value)})
+        var info := {"name": setting, "type": typeof(default_value)}
+        if hints.has(property):
+            # the enum's names, a slider's range
+            info["hint"] = hints[property]["hint"]
+            info["hint_string"] = hints[property]["hint_string"]
+        ProjectSettings.add_property_info(info)
         ProjectSettings.set_initial_value(setting, default_value)
 
 

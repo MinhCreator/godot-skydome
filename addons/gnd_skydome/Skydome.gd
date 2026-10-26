@@ -6,9 +6,11 @@ signal time_changed(day: int, time: float)
 signal day_changed(day: int)
 
 const SUN_SHAFTS_EFFECT_SCRIPT = preload("SunShaftsCompositorEffect.gd")
+const CLOUD_SHADOWS_EFFECT_SCRIPT = preload("CloudShadowsCompositorEffect.gd")
 const FILMIC_SKY_SHADER := preload("res://addons/gnd_skydome/filmic_procedural_sky.gdshader")
 const FILMIC_SKY_HALF_RES_SHADER := preload("res://addons/gnd_skydome/filmic_procedural_sky_half_res.gdshader")
 const CLOUD_NOISE_TEXTURE := preload("res://addons/gnd_skydome/cloud_noise.png")
+const CLOUD_DETAIL_NOISE_TEXTURE := preload("res://addons/gnd_skydome/cloud_detail_noise.png")
 const EDITOR_ACCESS_SCRIPT_PATH := "res://addons/gnd_skydome/EditorAccess.gd"
 # The fog_density boost of the volumetric fog (vol_fog_density_boost) is tuned for the default fog
 # distances below. A fog set to reach further has to be thinner in front of the camera too, so the
@@ -34,8 +36,11 @@ var _cloud_motion_time: float = 0.0
 var _cloud_evolution_time: float = 0.0
 var _sky_material: ShaderMaterial
 var _compositor_effect: SunShaftsCompositorEffect
+var _cloud_shadows_effect: CloudShadowsCompositorEffect
+var _cloud_origin_km: Vector2 = Vector2.ZERO
 var _light: DirectionalLight3D
 var _is_ready: bool = false
+var _showing_cloud_types: bool = false
 var _is_daytime: bool = true
 var _day_blend: float = 1.0
 var _sunset_blend: float = 0.0
@@ -81,6 +86,28 @@ func _success(x):
     set(v):
         shader_high_quality_sky = v
         _set_shader_param("high_quality_sky", v)
+## Draws the clouds at half the resolution and the rest of the sky in full: cheaper, with slightly
+## softer cloud edges
+@export var clouds_half_resolution: bool = false:
+    set(v):
+        clouds_half_resolution = v
+        _apply_sky_shader()
+## The most steps a ray takes through the cumulus: fewer - cheaper, grainier
+@export_range(24, 128) var clouds_max_steps: int = 128:
+    set(v):
+        clouds_max_steps = clampi(v, 24, 128)
+        _set_shader_param("cloud_max_steps", clouds_max_steps)
+## The puffs of a cumulus shade each other; without it only the heaps do
+@export var clouds_detailed_lighting: bool = true:
+    set(v):
+        clouds_detailed_lighting = v
+        _set_shader_param("cloud_detailed_lighting", v)
+## The clouds cast their shadows on the scene (a compositor effect)
+@export var clouds_ground_shadows: bool = true:
+    set(v):
+        clouds_ground_shadows = v
+        _update_cloud_shadows_effect()
+        _update_sun_transform()
 
 @export_group("Sunset", "sunset")
 ## Sun elevation the sunset colours start to fade at and are gone above. Light reddens noticeably
@@ -299,26 +326,31 @@ func _success(x):
         clouds_auto_types = v
         _apply_cloud_types()
         _update_sun_transform()
+## How much of each kind of cloud. With clouds_auto_types on they show what it picked, and moving
+## one of them in the editor turns it off.
 @export_range(0.0, 1.0, 0.001) var clouds_cumulus: float = 0.25:
     set(v):
         clouds_cumulus = clampf(v, 0.0, 1.0)
+        if _showing_cloud_types:
+            return
+        _take_over_cloud_types()
         _apply_cloud_types()
         _update_sun_transform()
 @export_range(0.0, 1.0, 0.001) var clouds_stratus: float = 0.0:
     set(v):
         clouds_stratus = clampf(v, 0.0, 1.0)
+        if _showing_cloud_types:
+            return
+        _take_over_cloud_types()
         _apply_cloud_types()
         _update_sun_transform()
 @export_range(0.0, 1.0, 0.001) var clouds_cirrus: float = 0.2:
     set(v):
         clouds_cirrus = clampf(v, 0.0, 1.0)
+        if _showing_cloud_types:
+            return
+        _take_over_cloud_types()
         _apply_cloud_types()
-## Draws the clouds at half the resolution and the rest of the sky in full: cheaper, with slightly
-## softer cloud edges
-@export var clouds_half_resolution: bool = false:
-    set(v):
-        clouds_half_resolution = v
-        _apply_sky_shader()
 @export var clouds_opacity: float = 0.85:
     set(v):
         clouds_opacity = v
@@ -373,7 +405,13 @@ func _success(x):
     set(v):
         clouds_shadow_soften_end = clampf(v, 0.0, 1.0)
         _update_sun_transform()
+@export_subgroup("Ground shadows", "clouds_ground_shadow")
+## How much of the light a cloud's full shadow on the ground takes away
+@export_range(0.0, 1.0, 0.001) var clouds_ground_shadow_strength: float = 0.6
+## Draws the world position the shadows are worked out from (a grid of 10 m) instead of the scene
+@export var clouds_ground_shadow_debug: bool = false
 @export_subgroup("Motion", "clouds")
+## How fast the stars twinkle (the clouds follow clouds_wind_* and clouds_evolution_speed)
 @export var clouds_time_scale: float = 6.0:
     set(v):
         clouds_time_scale = v
@@ -391,6 +429,10 @@ func _success(x):
         clouds_wind_speed_multiplier = v
         _update_cloud_wind()
 @export var clouds_motion_scale: float = 0.12
+## Plays the clouds in the editor, where the time of day stands still and so do they
+@export var clouds_preview_in_editor: bool = false
+## World seconds a second of the preview plays
+@export var clouds_preview_time_scale: float = 60.0
 ## How fast the clouds billow, in the cloud time the world's seconds advance
 @export var clouds_evolution_speed: float = 0.04
 ## How far the puffs roll out of a cloud as it billows
@@ -759,10 +801,26 @@ func _ready() -> void:
 
 func _exit_tree():
     _remove_sunshafts_compositor_effect()
+    _remove_cloud_shadows_effect()
 
 func _process(_delta: float) -> void:
+    _recover_after_reload()
     _advance_time_transition(_delta)
+    _preview_clouds(_delta)
+    _process_cloud_origin()
+    _process_cloud_shadows()
     _process_sunshafts()
+
+
+## The editor reloads a tool script after it is edited: the members that are not exported come back
+## empty and _ready() does not run again, so every setter did nothing until the scene was reopened
+func _recover_after_reload() -> void:
+    if _is_ready or not is_node_ready():
+        return
+    _rendered_day = day_of_year
+    _rendered_time = time_of_day
+    _is_ready = true
+    _refresh()
 
 
 func apply_now() -> void:
@@ -783,6 +841,8 @@ func _refresh() -> void:
     _light = _get_directional_light()
 
     _install_sunshafts_compositor_effect()
+    _remove_cloud_shadows_effect()
+    _update_cloud_shadows_effect()
     _init_sky()
     _update_sun_transform()
     _update_cloud_time()
@@ -809,10 +869,23 @@ func _get_cloud_types() -> Vector3:
     return Vector3(cumulus, stratus, cirrus)
 
 
+## A kind of cloud set by hand in the editor takes over from clouds_auto_types, which ignored it
+func _take_over_cloud_types() -> void:
+    if clouds_auto_types and _is_ready and Engine.is_editor_hint():
+        clouds_auto_types = false
+
+
 func _apply_cloud_types() -> void:
     if not _sky_material:
         return
     var types := _get_cloud_types()
+    if clouds_auto_types:
+        # the sliders show the kinds the coverage picked
+        _showing_cloud_types = true
+        clouds_cumulus = types.x
+        clouds_stratus = types.y
+        clouds_cirrus = types.z
+        _showing_cloud_types = false
     _sky_material.set_shader_parameter("cloud_cumulus", types.x)
     _sky_material.set_shader_parameter("cloud_stratus", types.y)
     _sky_material.set_shader_parameter("cloud_cirrus", types.z)
@@ -990,6 +1063,9 @@ func _sync_sky_shader_params() -> void:
     _sky_material.set_shader_parameter("rainbow_intensity", rainbow_intensity)
     _sky_material.set_shader_parameter("rainbow_secondary_intensity", rainbow_secondary_intensity)
     _sky_material.set_shader_parameter("high_quality_sky", shader_high_quality_sky)
+    _sky_material.set_shader_parameter("cloud_max_steps", clouds_max_steps)
+    _sky_material.set_shader_parameter("cloud_detailed_lighting", clouds_detailed_lighting)
+    _sky_material.set_shader_parameter("cloud_origin_km", _cloud_origin_km)
 
     _sky_material.set_shader_parameter("sunset_bottom_color", shader_sunset_bottom_color)
     _sky_material.set_shader_parameter("sunset_horizon_color", shader_sunset_horizon_color)
@@ -1027,6 +1103,7 @@ func _sync_sky_shader_params() -> void:
     _sky_material.set_shader_parameter("moon_texture", moon_texture)
 
     _sky_material.set_shader_parameter("cloud_noise", CLOUD_NOISE_TEXTURE)
+    _sky_material.set_shader_parameter("cloud_detail_noise", CLOUD_DETAIL_NOISE_TEXTURE)
     _sky_material.set_shader_parameter("cloud_cumulus_scale", clouds_cumulus_scale)
     _sky_material.set_shader_parameter("cloud_cirrus_scale", clouds_cirrus_scale)
     _sky_material.set_shader_parameter("cloud_detail_scale", clouds_detail_scale)
@@ -1077,6 +1154,16 @@ func _update_cloud_time(current_total_hours: float = INF) -> void:
         _cloud_evolution_time += delta_world_seconds * clouds_evolution_speed
 
     _set_shader_param("cloud_time", _get_cloud_time_value())
+    _set_shader_param("cloud_motion_time", _cloud_motion_time)
+    _set_shader_param("cloud_evolution_time", _cloud_evolution_time)
+
+
+func _preview_clouds(delta: float) -> void:
+    if not clouds_preview_in_editor or not Engine.is_editor_hint() or not _is_ready:
+        return
+    var world_seconds := delta * clouds_preview_time_scale
+    _cloud_motion_time += world_seconds * _get_cloud_wind_speed() * clouds_motion_scale
+    _cloud_evolution_time += world_seconds * clouds_evolution_speed
     _set_shader_param("cloud_motion_time", _cloud_motion_time)
     _set_shader_param("cloud_evolution_time", _cloud_evolution_time)
 
@@ -1334,7 +1421,9 @@ func _apply_state_params(env: Environment, light: DirectionalLight3D) -> void:
     _set_shader_param("moon_glow_strength", maxf(0.0, moon_glow_strength * (1.0 - cloud_mix * 0.96)))
 
     if light:
-        light.light_energy *= 1.0 - sky_overcast * clouds_light_occlusion
+        # the shadows on the ground take their share of the light where the clouds are
+        var ground_shadows := clouds_ground_shadow_strength if _cloud_shadows_effect else 0.0
+        light.light_energy *= 1.0 - sky_overcast * clouds_light_occlusion * (1.0 - ground_shadows)
         light.light_energy += current_lightning_flash * lerpf(storm_flash_light_energy_clear, storm_flash_light_energy_overcast, sky_overcast)
         light.light_color = light.light_color.lerp(Color(0.58, 0.62, 0.68, 1.0), overcast_cooling * 0.94)
         light.light_color = light.light_color.lerp(storm_flash_light_color, current_lightning_flash * 0.8)
@@ -1427,6 +1516,19 @@ func _install_sunshafts_compositor_effect() -> void:
     if not sunshafts_enabled or not _is_ready:
         return
 
+    var compositor := _get_or_create_compositor()
+    if not compositor:
+        return
+
+    _compositor_effect = SUN_SHAFTS_EFFECT_SCRIPT.new()
+    var effects = compositor.compositor_effects
+    effects.insert(0, _compositor_effect)
+    compositor.compositor_effects = effects
+    _success("Installed sunshafts compositor effect")
+
+
+## The compositor the effects go into, made where there is none, or a local copy of a saved one
+func _get_or_create_compositor() -> Compositor:
     var compositor := _get_compositor()
     if not compositor:
         var has_target := false
@@ -1445,33 +1547,88 @@ func _install_sunshafts_compositor_effect() -> void:
             compositor = Compositor.new()
             _set_compositor(compositor)
         else:
-            return
+            return null
 
     if not compositor.resource_path.is_empty():
         compositor = compositor.duplicate(true) as Compositor
         _set_compositor(compositor)
-
-    _compositor_effect = SUN_SHAFTS_EFFECT_SCRIPT.new()
-    var effects = compositor.compositor_effects
-    effects.insert(0, _compositor_effect)
-    compositor.compositor_effects = effects
-    _success("Installed sunshafts compositor effect")
+    return compositor
 
 
 func _remove_sunshafts_compositor_effect() -> void:
+    _remove_compositor_effects(SUN_SHAFTS_EFFECT_SCRIPT)
+    _compositor_effect = null
+
+
+func _remove_compositor_effects(script: Script) -> void:
     for comp in _get_all_compositors():
         var effects = comp.compositor_effects
         var changed = false
         var i := effects.size() - 1
         while i >= 0:
-            if effects[i] != null and effects[i].get_script() == SUN_SHAFTS_EFFECT_SCRIPT:
+            if effects[i] != null and effects[i].get_script() == script:
                 effects.remove_at(i)
                 changed = true
             i -= 1
         if changed:
             comp.compositor_effects = effects
 
-    _compositor_effect = null
+
+func _update_cloud_shadows_effect() -> void:
+    # Exported setters also run during _ready's settings import, before the targets are bound.
+    if not clouds_ground_shadows or not _is_ready:
+        if _cloud_shadows_effect:
+            _remove_cloud_shadows_effect()
+        return
+    if _cloud_shadows_effect:
+        return
+    var compositor := _get_or_create_compositor()
+    if not compositor:
+        return
+    _cloud_shadows_effect = CLOUD_SHADOWS_EFFECT_SCRIPT.new()
+    var effects = compositor.compositor_effects
+    effects.append(_cloud_shadows_effect)
+    compositor.compositor_effects = effects
+    _process_cloud_shadows()
+
+
+func _remove_cloud_shadows_effect() -> void:
+    _remove_compositor_effects(CLOUD_SHADOWS_EFFECT_SCRIPT)
+    _cloud_shadows_effect = null
+
+
+## The clouds stay over the ground as the camera moves
+func _process_cloud_origin() -> void:
+    if not _sky_material:
+        return
+    var camera := _find_active_camera()
+    if not camera:
+        return
+    var origin := Vector2(camera.global_position.x, camera.global_position.z) / 1000.0
+    if origin.distance_squared_to(_cloud_origin_km) > 0.0005 * 0.0005:
+        _cloud_origin_km = origin
+        _set_shader_param("cloud_origin_km", origin)
+
+
+func _process_cloud_shadows() -> void:
+    if not _cloud_shadows_effect or not _sky_material:
+        return
+    var types := _get_cloud_types()
+    _cloud_shadows_effect.amounts = Vector4(types.x, types.y, clouds_storminess, clouds_cumulus_scale)
+    _cloud_shadows_effect.layers = Vector4(
+        clouds_cumulus_altitude, clouds_stratus_altitude, clouds_softness, clouds_absorption)
+    var wind_direction: Variant = _sky_material.get_shader_parameter("cloud_wind_direction")
+    if wind_direction is Vector2:
+        _cloud_shadows_effect.wind_direction = wind_direction
+    _cloud_shadows_effect.motion_time = _cloud_motion_time
+    var strength := 0.0
+    if _light:
+        var sun_direction := _light.global_transform.basis.z.normalized()
+        _cloud_shadows_effect.sun_direction = sun_direction
+        # the moon's shadows are too faint to bother with
+        strength = clouds_ground_shadow_strength * clampf(sun_direction.y * 10.0, 0.0, 1.0)
+    _cloud_shadows_effect.strength = strength
+    _cloud_shadows_effect.debug_world_position = clouds_ground_shadow_debug
 
 func _update_effect() -> void:
     if not sunshafts_enabled:

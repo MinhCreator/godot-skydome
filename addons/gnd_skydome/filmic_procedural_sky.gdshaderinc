@@ -4,6 +4,9 @@
 // R - cumulus billow, G - puffs, B - weather map / stratus, A - swirl / cirrus fibres
 // (tools/bake_cloud_noise.gd)
 uniform sampler2D cloud_noise : filter_linear_mipmap_anisotropic, repeat_enable;
+// RGB - inverted Worley, coarse to fine: the puffs the cumulus are eroded into
+// (tools/bake_cloud_detail_noise.gd)
+uniform sampler3D cloud_detail_noise : filter_linear_mipmap, repeat_enable;
 uniform sampler2D moon_tex : source_color, filter_linear_mipmap, repeat_disable;
 
 group_uniforms DaySky;
@@ -127,6 +130,12 @@ uniform float cloud_time = 0.0;
 uniform vec2 cloud_wind_direction = vec2(0.8, 0.3);
 uniform float cloud_motion_time = 0.0;
 uniform float cloud_evolution_time = 0.0;
+// The camera's place in the world, so the clouds stay over the ground instead of following it (and
+// the shadows they cast on it line up with them)
+uniform vec2 cloud_origin_km = vec2(0.0);
+// Quality: the most steps through the cumulus, and whether its puffs shade each other
+uniform int cloud_max_steps = 128;
+uniform bool cloud_detailed_lighting = true;
 
 const float ASTRONOMICAL_UNIT_KM = 149597870.7;
 const float SOLAR_RADIUS_KM = 695700.0;
@@ -225,7 +234,7 @@ float remap_saturate(float value, float low, float high) {
 }
 
 vec2 cloud_wind_offset_km(float speed) {
-	return cloud_wind_direction * cloud_motion_time * CLOUD_WIND_KM * speed;
+	return cloud_wind_direction * cloud_motion_time * CLOUD_WIND_KM * speed - cloud_origin_km;
 }
 
 // The sun lights the clouds until it is a little below the horizon (a high cloud, raised by
@@ -273,86 +282,173 @@ vec3 cloud_flash_light(float density, float weather) {
 	return vec3(0.75, 0.82, 1.0) * cloud_flash * 1.5 * (1.0 - exp(-density * 2.0)) * mix(0.3, 1.0, weather);
 }
 
-// Cumulus, and the cumulonimbus of a storm: heaps eroded into puffs, which roll out of the cloud
-// as it billows
+// Cumulus, and the cumulonimbus of a storm, as a volume: a slab above cloud_cumulus_altitude the
+// heaps rise out of, each as tall as the billow under it is strong - flat bases, domed tops eroded
+// into puffs, their sides showing towards the horizon and the light running through them
+// steps through the slab: enough for one in its skin, a tenth of it deep
+// How far (of the slab's height) the puffs swell a cloud out and pull it in
+const float CUMULUS_PUFF_HEIGHT = 0.4;
+// the coarsest puffs come four to a detail tile; this many tiles to one of cloud_detail_scale
+const float CUMULUS_DETAIL_CELLS = 2.5;
+const int CUMULUS_MIN_STEPS = 24;
+const int CUMULUS_MAX_STEPS = 128;
+
+struct CumulusSample {
+	float density;
+	float puffs;
+};
+
+// The height above the observer of a point dist along dir, over the curved Earth
+float cloud_point_height(vec3 dir, float dist) {
+	return sqrt(dist * dist + CLOUD_EARTH_RADIUS_KM * CLOUD_EARTH_RADIUS_KM
+		+ 2.0 * CLOUD_EARTH_RADIUS_KM * dist * dir.y) - CLOUD_EARTH_RADIUS_KM;
+}
+
+// How far up the slab (0 - 1) the heap over uv reaches, 0 where there is none: the billow over
+// the coverage threshold, rounded into a dome - steep sides from a flat base, a broad crown
+float cumulus_top(vec2 uv, vec2 weather_uv, float lod, out vec4 noise) {
+	// the shape from a blurred billow, the sharp Worley ridges in it made tall spikes
+	noise = textureLod(cloud_noise, uv, max(lod, 2.0));
+	float weather = textureLod(cloud_noise, weather_uv, max(lod - 2.7, 0.0)).b;
+	float coverage = saturate(cloud_cumulus * mix(0.45, 1.5, weather) + cloud_storminess * 0.15);
+	float rise = remap_saturate(noise.r, 1.0 - coverage, 1.0 - coverage + mix(0.45, 0.25, cloud_storminess));
+	// a dome: rising steeply from the rim, broad and round on top
+	return 1.0 - (1.0 - rise) * (1.0 - rise);
+}
+
+// p - the point in kilometres, its y above the base; height - 0 at the base, 1 at the top of the slab
+CumulusSample cumulus_density(vec3 p, vec2 uv, vec2 weather_uv, float height, float lod, float footprint, float erosion) {
+	CumulusSample s;
+	s.density = 0.0;
+	s.puffs = 0.0;
+	vec4 noise;
+	float top = cumulus_top(uv, weather_uv, lod, noise);
+	// the puffs below raise it by up to half this much
+	if (top <= 0.0 || top + CUMULUS_PUFF_HEIGHT * 0.5 <= height) {
+		return s;
+	}
+	// The puffs, in 3D: they rise through the cloud as it billows
+	float detail_km = cloud_cumulus_scale / max(cloud_detail_scale, 0.1) / CUMULUS_DETAIL_CELLS;
+	vec3 detail_p = (p - vec3(0.0, cloud_evolution_time * CLOUD_BILLOW_RATE * detail_km * 0.15, 0.0)) / detail_km
+		+ vec3(noise.a * 0.3, 0.0, 0.0);
+	float detail_lod = log2(max(footprint / detail_km * 64.0, 1.0));
+	vec3 detail = textureLod(cloud_detail_noise, detail_p, detail_lod).rgb;
+	s.puffs = dot(detail, vec3(0.625, 0.25, 0.125));
+	// They swell the surface out and pull it in, the less near the flat base. Under it the density
+	// builds up over a tenth of the slab, the finer puffs eating into it.
+	float surface = top + (s.puffs - 0.5) * CUMULUS_PUFF_HEIGHT * smoothstep(0.0, 0.3, height) * smoothstep(0.0, 0.15, top);
+	// The base is flat only roughly: it curls up towards the rim, sags under the puffs and fades
+	// in over a stretch, not cut off along the bottom of the slab
+	float bottom = 0.05 + 0.25 * (1.0 - top) * (1.0 - top) + (0.6 - s.puffs) * 0.12;
+	float shape = saturate((surface - height) / 0.1) * smoothstep(bottom, bottom + 0.12, height);
+	float erode = (1.0 - mix(detail.g, detail.b, height)) * erosion * mix(0.4, 0.8, height);
+	s.density = remap_saturate(shape, erode, 1.0);
+	return s;
+}
+
+// Henyey-Greenstein phase function, normalised to 1 at g = 0
+float cloud_phase(float cos_theta, float g) {
+	float g2 = g * g;
+	return (1.0 - g2) / pow(1.0 + g2 - 2.0 * g * cos_theta, 1.5);
+}
+
 vec4 cumulus_layer(vec3 dir, CloudLight light, out float dist) {
 	float storm = cloud_storminess;
-	dist = cloud_layer_distance(dir, cloud_cumulus_altitude);
+	float base = cloud_cumulus_altitude;
+	// a cumulonimbus towers
+	float thickness = 1.5 + storm * 4.5;
 	float scale = cloud_cumulus_scale * (1.0 + storm * 0.8);
-	vec2 uv = (dir.xz * dist - cloud_wind_offset_km(1.0)) / scale;
-	vec2 uv_dx = dFdx(uv);
-	vec2 uv_dy = dFdy(uv);
-	vec4 noise = texture(cloud_noise, uv);
-	// the weather drifts slower than the clouds, which grow and thin out as they pass through it
-	float weather = texture(cloud_noise, (dir.xz * dist - cloud_wind_offset_km(0.6)) / (scale * 6.7) + vec2(0.37, 0.11)).b;
-	float coverage = saturate(cloud_cumulus * mix(0.45, 1.5, weather) + storm * 0.15);
-	float body = cumulus_body(noise.r, coverage);
-	if (body <= 0.0) {
+	float start = cloud_layer_distance(dir, base);
+	// towards the horizon the ray runs through the slab for a hundred kilometres, the far end of it
+	// lost in the haze (and the further it went the more clouds it lit, 2.5x the cost at 80 km)
+	float end = min(cloud_layer_distance(dir, base + thickness), start + 30.0);
+	dist = start;
+	if (dir.y < -0.02) {
 		return vec4(0.0);
 	}
-
-	// Billowing: two copies of the puffs flow out of the cloud's core (down the billow's slope,
-	// swirling to the side) and take turns, each fading out before it jumps back
-	float h = 0.015;
-	vec2 slope = vec2(
-		textureGrad(cloud_noise, uv + vec2(h, 0.0), uv_dx, uv_dy).r,
-		textureGrad(cloud_noise, uv + vec2(0.0, h), uv_dx, uv_dy).r
-	) - noise.r;
-	// not normalised: a direction that turned on the spot where the billow is flat tore the puffs
-	// into streaks
-	vec2 outward = -slope / 0.06;
-	outward /= max(1.0, length(outward));
-	vec2 flow = (outward + vec2(-outward.y, outward.x) * (noise.a - 0.5)) * cloud_billow_strength;
-	float billow_time = cloud_evolution_time * CLOUD_BILLOW_RATE + noise.a;
-	float phase0 = fract(billow_time);
-	float phase1 = fract(billow_time + 0.5);
-	vec2 puff_uv = uv * cloud_detail_scale;
-	vec2 puff_dx = uv_dx * cloud_detail_scale;
-	vec2 puff_dy = uv_dy * cloud_detail_scale;
-	float puffs0 = textureGrad(cloud_noise, puff_uv - flow * phase0 * CLOUD_BILLOW_TRAVEL, puff_dx, puff_dy).g;
-	float puffs1 = textureGrad(cloud_noise, puff_uv - flow * phase1 * CLOUD_BILLOW_TRAVEL + vec2(0.5), puff_dx, puff_dy).g;
-	float puffs = mix(puffs0, puffs1, abs(1.0 - 2.0 * phase0));
-
-	float erosion = mix(0.55, 0.3, storm);
-	float density = remap_saturate(body, (1.0 - puffs) * erosion, 1.0);
-	if (density <= 0.0) {
-		return vec4(0.0);
-	}
-
-	// Light through the cloud: the run of the light across the layer's thickness, sampled twice
-	float thickness_km = mix(0.8, 4.0, storm);
-	float horizontal = length(light.dir.xz);
-	vec2 towards_light = horizontal > 0.001 ? light.dir.xz / horizontal : vec2(0.0);
-	float reach_km = min(thickness_km * horizontal / max(light.dir.y, 0.08), 6.0);
-	vec2 light_uv = towards_light * reach_km / scale;
-	float near = cumulus_body(textureGrad(cloud_noise, uv + light_uv * 0.3, uv_dx, uv_dy).r, coverage);
-	float far = cumulus_body(textureGrad(cloud_noise, uv + light_uv, uv_dx, uv_dy).r, coverage);
-	float optical_depth = (density * 0.6 + near * 0.8 + far * 0.6) * cloud_absorption * thickness_km;
-	// multiple scattering keeps a thick cloud from turning black
-	float transmittance = max(exp(-optical_depth), exp(-optical_depth * 0.25) * 0.5);
-	// overhead it is the base that shows, towards the horizon more of the lit sides and tops
-	float side = 1.0 - saturate(dir.y * 1.5);
-	transmittance = mix(transmittance, sqrt(transmittance), side);
+	// the angle one pixel spans, for the mip level of the noise at a distance
+	float pixel_angle = max(length(fwidth(dir)), 1e-5);
+	// and how much the slab foreshortens it towards the horizon
+	float grazing = inversesqrt(max(dir.y, 0.03));
+	vec2 wind = cloud_wind_offset_km(1.0);
+	vec2 weather_wind = cloud_wind_offset_km(0.6);
+	float erosion = mix(0.7, 0.4, storm);
+	// a cloud stops the light the faster the crisper its edges are meant to be (per kilometre)
+	float extinction = 1.5 / max(cloud_softness, 0.02);
+	float light_extinction = extinction * cloud_absorption * 0.5;
 
 	float cos_theta = dot(dir, light.dir);
-	float silver_lining = pow(saturate(cos_theta), 6.0) * cloud_forward_scatter * exp(-density * 2.5) * 1.5;
-	float back = saturate(-cos_theta) * cloud_backscatter;
-	// the puffs bulge: lighter on their crowns, darker in the folds between them
-	float bulge = mix(0.8, 1.1, puffs);
-	vec3 lit = light.color * (transmittance * (1.0 + back) * 1.6 * bulge + silver_lining);
+	// a bright forward lobe (the silver lining) and a dim backward one
+	float phase = mix(cloud_phase(cos_theta, 0.15), cloud_phase(cos_theta, 0.75), 0.25 * cloud_forward_scatter)
+		+ saturate(-cos_theta) * cloud_backscatter;
+	// two samples towards the light: how much cloud is above and in front of a point
+	float light_y = max(light.dir.y, 0.05);
+	vec3 light_step = light.dir * min(thickness * 0.025 / light_y, 0.2);
 
-	// The edge of a heap nearer the observer shows its base, the far one its sunlit top: where the
-	// billow rises along the view, a darker underside
-	vec2 view_xz = dir.xz / max(length(dir.xz), 0.001);
-	float underside = clamp(dot(outward, -view_xz), -1.0, 1.0) * side;
-	lit *= 1.0 - underside * 0.35;
-	// seen from below, the thicker the cloud the darker its base
-	vec3 ambient = light.ambient * mix(1.15, 0.6, density * (1.0 - side * 0.5)) * bulge * (1.0 - underside * 0.2);
-	ambient = mix(ambient, cloud_storm_color * dot(light.ambient, vec3(0.333)) * 1.2, storm * density);
-	vec3 color = (ambient + lit) * mix(1.0, 0.45, storm * density);
-	color += cloud_flash_light(density, weather);
-	float alpha = 1.0 - exp(-density / max(cloud_softness, 0.02));
-	return vec4(color, alpha);
+	int steps = clamp(int((end - start) / (thickness * 0.02)), CUMULUS_MIN_STEPS, clamp(cloud_max_steps, CUMULUS_MIN_STEPS, CUMULUS_MAX_STEPS));
+	float step_length = (end - start) / float(steps);
+	float t = start + step_length * hash(dir * 4096.0);
+	float transmittance = 1.0;
+	vec3 color = vec3(0.0);
+	float weighted_dist = 0.0;
+	float weight = 0.0;
+	for (int i = 0; i < steps; i++) {
+		float height = (cloud_point_height(dir, t) - base) / thickness;
+		vec2 p = dir.xz * t;
+		vec2 uv = (p - wind) / scale;
+		vec2 weather_uv = (p - weather_wind) / (scale * 6.7) + vec2(0.37, 0.11);
+		float footprint = t * pixel_angle * grazing;
+		float lod = log2(footprint / scale * 512.0);
+		CumulusSample s = cumulus_density(vec3(p.x, height * thickness, p.y), uv, weather_uv, height, lod, footprint, erosion);
+		if (s.density > 0.0) {
+			// Towards the light: the puffs close by, which shade each other, then the heaps further
+			// off, softened, or their shadows fall in straight creases
+			float od = s.density * 0.5;
+			for (int j = 1; j <= 5; j++) {
+				vec3 lp = vec3(p.x, height * thickness, p.y) + light_step * float(j * j);
+				float light_height = lp.y / thickness;
+				vec2 light_uv = (lp.xz - wind) / scale;
+				vec2 light_weather_uv = (lp.xz - weather_wind) / (scale * 6.7) + vec2(0.37, 0.11);
+				float light_density;
+				if (j <= 3 && cloud_detailed_lighting) {
+					light_density = cumulus_density(lp, light_uv, light_weather_uv, light_height, lod + 0.5, footprint * 1.5, erosion).density;
+				} else {
+					vec4 noise;
+					light_density = saturate((cumulus_top(light_uv, light_weather_uv, lod + 1.0, noise) - light_height) / 0.3);
+				}
+				od += light_density * float(2 * j - 1);
+			}
+			od *= length(light_step) * light_extinction;
+			// the light scattered over and over keeps a thick cloud from going dark inside: a few
+			// octaves of it, each going deeper and weaker
+			float light_transmittance = exp(-od) + exp(-od * 0.25) * 0.5 + exp(-od * 0.06) * 0.25;
+			// the puffs bulge: lighter on their crowns, darker in the folds between them
+			float bulge = mix(0.75, 1.15, s.puffs);
+			// lit from the sky above, so darker underneath and the more the thicker the cloud
+			vec3 ambient = light.ambient * mix(0.6, 1.2, height) * bulge;
+			ambient = mix(ambient, cloud_storm_color * dot(light.ambient, vec3(0.333)) * 1.2, storm * (1.0 - height * 0.5));
+			vec3 lit = light.color * light_transmittance * phase * 1.1 * bulge;
+			vec3 radiance = (ambient + lit) * mix(1.0, 0.5, storm);
+			radiance += cloud_flash_light(s.density * 2.0, 1.0 - height);
+
+			float step_transmittance = exp(-s.density * extinction * step_length);
+			float contribution = transmittance * (1.0 - step_transmittance);
+			color += radiance * contribution;
+			weighted_dist += t * contribution;
+			weight += contribution;
+			transmittance *= step_transmittance;
+			if (transmittance < 0.01) {
+				break;
+			}
+		}
+		t += step_length;
+	}
+	float alpha = 1.0 - transmittance;
+	if (weight > 0.0) {
+		dist = weighted_dist / weight;
+	}
+	// straight alpha, as the other layers
+	return alpha > 0.0001 ? vec4(color / alpha, alpha) : vec4(0.0);
 }
 
 // Stratus, a grey sheet with soft folds; a storm makes it heavy, dark and lumpy
