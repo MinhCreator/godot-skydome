@@ -5,25 +5,8 @@
 [ext_resource type="Script" uid="uid://pw1ljvn4g7cy" path="res://addons/gnd_skydome/SunShaftsCompositorEffect.gd" id="2_kvaeo"]
 [ext_resource type="Script" uid="uid://basoy6rt3agx1" path="res://addons/free_look_camera/free_look_camera.gd" id="3_yjwmt"]
 
-[sub_resource type="FastNoiseLite" id="FastNoiseLite_l0l5j"]
-seed = 10
-
-[sub_resource type="NoiseTexture2D" id="NoiseTexture2D_slutl"]
-noise = SubResource("FastNoiseLite_l0l5j")
-seamless = true
-
-[sub_resource type="FastNoiseLite" id="FastNoiseLite_3342m"]
-seed = 100
-frequency = 0.008
-
-[sub_resource type="NoiseTexture2D" id="NoiseTexture2D_ajatb"]
-noise = SubResource("FastNoiseLite_3342m")
-seamless = true
-
 [sub_resource type="ShaderMaterial" id="ShaderMaterial_j0qwp"]
 shader = ExtResource("1_ys7se")
-shader_parameter/cloud_tex_a = SubResource("NoiseTexture2D_slutl")
-shader_parameter/cloud_tex_b = SubResource("NoiseTexture2D_ajatb")
 shader_parameter/lower_sky_color = Color(0.655, 0.706, 0.79, 1)
 shader_parameter/horizon_color = Color(0.832, 0.86, 0.886, 1)
 shader_parameter/zenith_color = Color(0.2373352, 0.4190016, 0.7890625, 1)
@@ -70,18 +53,8 @@ shader_parameter/moon_size = 1.0
 shader_parameter/moon_glow_strength = 0.1
 shader_parameter/moon_eclipse_size = 0.8
 shader_parameter/moon_glow_size = 1.0
-shader_parameter/cloud_scroll_a = Vector2(0.0012, 0.00015)
-shader_parameter/cloud_scroll_b = Vector2(-0.0018, 0.0004)
-shader_parameter/cloud_scale_a = Vector2(0.045, 0.055)
-shader_parameter/cloud_scale_b = Vector2(0.082, 0.125)
-shader_parameter/cloud_plane_height = 0.187
-shader_parameter/cloud_plane_curve = 0.595
-shader_parameter/cloud_warp_strength = 0.053
-shader_parameter/cloud_coverage = 0.25
 shader_parameter/cloud_softness = 0.2
 shader_parameter/cloud_opacity = 0.87125
-shader_parameter/cloud_horizon_fade = 0.481
-shader_parameter/cloud_top_fade = 0.118
 shader_parameter/cloud_light_color = Color(0.97025, 0.9555, 0.935125, 1)
 shader_parameter/cloud_shadow_color = Color(0.4, 0.45, 0.55, 1)
 shader_parameter/cloud_forward_scatter = 1.5
@@ -95,12 +68,8 @@ shader_parameter/rendered_time_of_day = 6.8870000000000005
 shader_parameter/observer_latitude_deg = 50.05000000000001
 shader_parameter/cloud_time = 7817.322
 shader_parameter/cloud_wind_direction = Vector2(0.9363292, 0.35112345)
-shader_parameter/cloud_wind_speed = 1.0
 shader_parameter/cloud_motion_time = 0.0
-shader_parameter/cloud_motion_scale = 0.12
 shader_parameter/cloud_evolution_time = 0.0
-shader_parameter/cloud_evolution_strength = 0.18
-shader_parameter/cloud_evolution_scale = 0.018
 
 [sub_resource type="Sky" id="Sky_dg5qx"]
 sky_material = SubResource("ShaderMaterial_j0qwp")

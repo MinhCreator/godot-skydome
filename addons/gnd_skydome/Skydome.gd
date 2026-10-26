@@ -7,6 +7,8 @@ signal day_changed(day: int)
 
 const SUN_SHAFTS_EFFECT_SCRIPT = preload("SunShaftsCompositorEffect.gd")
 const FILMIC_SKY_SHADER := preload("res://addons/gnd_skydome/filmic_procedural_sky.gdshader")
+const FILMIC_SKY_HALF_RES_SHADER := preload("res://addons/gnd_skydome/filmic_procedural_sky_half_res.gdshader")
+const CLOUD_NOISE_TEXTURE := preload("res://addons/gnd_skydome/cloud_noise.png")
 const EDITOR_ACCESS_SCRIPT_PATH := "res://addons/gnd_skydome/EditorAccess.gd"
 # The fog_density boost of the volumetric fog (vol_fog_density_boost) is tuned for the default fog
 # distances below. A fog set to reach further has to be thinner in front of the camera too, so the
@@ -37,8 +39,6 @@ var _is_ready: bool = false
 var _is_daytime: bool = true
 var _day_blend: float = 1.0
 var _sunset_blend: float = 0.0
-var _cloud_texture_a: Texture2D
-var _cloud_texture_b: Texture2D
 var _camera: Camera3D
 var _viewport_size: Vector2 = Vector2.ZERO
 var _editor_access = null
@@ -278,16 +278,53 @@ func _success(x):
     set(v):  night_vol_fog_length = v; _update_sun_transform()
 
 @export_group("Clouds", "clouds")
-@export var clouds_coverage: float = 0.25:
+## How cloudy the sky is. With clouds_auto_types on it picks the kinds of cloud as well: a few
+## cumulus and cirrus in a fair sky, heaped cumulus towards the middle, a stratus overcast at the top
+@export_range(0.0, 1.0, 0.001) var clouds_coverage: float = 0.25:
     set(v):
         clouds_coverage = clampf(v, 0.0, 1.0)
-        _set_shader_param("cloud_coverage", clouds_coverage)
+        _apply_cloud_types()
         _update_sun_transform()
+## The clouds before and in a storm: towering cumulonimbus with dark bases, a heavy, lumpy overcast,
+## dimmer light
+@export_range(0.0, 1.0, 0.001) var clouds_storminess: float = 0.0:
+    set(v):
+        clouds_storminess = clampf(v, 0.0, 1.0)
+        _apply_cloud_types()
+        _update_sun_transform()
+## The kinds of cloud follow clouds_coverage and clouds_storminess. Off - clouds_cumulus,
+## clouds_stratus and clouds_cirrus set them directly (clouds_storminess still applies).
+@export var clouds_auto_types: bool = true:
+    set(v):
+        clouds_auto_types = v
+        _apply_cloud_types()
+        _update_sun_transform()
+@export_range(0.0, 1.0, 0.001) var clouds_cumulus: float = 0.25:
+    set(v):
+        clouds_cumulus = clampf(v, 0.0, 1.0)
+        _apply_cloud_types()
+        _update_sun_transform()
+@export_range(0.0, 1.0, 0.001) var clouds_stratus: float = 0.0:
+    set(v):
+        clouds_stratus = clampf(v, 0.0, 1.0)
+        _apply_cloud_types()
+        _update_sun_transform()
+@export_range(0.0, 1.0, 0.001) var clouds_cirrus: float = 0.2:
+    set(v):
+        clouds_cirrus = clampf(v, 0.0, 1.0)
+        _apply_cloud_types()
+## Draws the clouds at half the resolution and the rest of the sky in full: cheaper, with slightly
+## softer cloud edges
+@export var clouds_half_resolution: bool = false:
+    set(v):
+        clouds_half_resolution = v
+        _apply_sky_shader()
 @export var clouds_opacity: float = 0.85:
     set(v):
         clouds_opacity = v
         _set_shader_param("cloud_opacity", v)
-@export var clouds_softness: float = 0.2:
+## Width of a cloud's fading edge: lower - crisper outlines
+@export_range(0.01, 1.0, 0.001) var clouds_softness: float = 0.12:
     set(v):
         clouds_softness = v
         _set_shader_param("cloud_softness", v)
@@ -295,23 +332,6 @@ func _success(x):
     set(v):
         clouds_light_energy_overcast = clampf(v, 0.0, 1.0)
         _update_sun_transform()
-@export_subgroup("Generator", "clouds_generator")
-@export var clouds_generator_seed_a: int = 10:
-    set(v):
-        clouds_generator_seed_a = v
-        _init_sky()
-@export var clouds_generator_seed_b: int = 100:
-    set(v):
-        clouds_generator_seed_b = v
-        _init_sky()
-@export var clouds_generator_frequency_a: float = 1.0:
-    set(v):
-        clouds_generator_frequency_a = v
-        _init_sky()
-@export var clouds_generator_frequency_b: float = 0.8:
-    set(v):
-        clouds_generator_frequency_b = v
-        _init_sky()
 
 @export_subgroup("Colors", "clouds_color")
 @export var clouds_color_light: Color = Color(1, 0.98, 0.95, 1):
@@ -322,6 +342,11 @@ func _success(x):
     set(v):
         clouds_color_shadow = v
         _set_shader_param("cloud_shadow_color", v)
+## The bases of storm clouds
+@export var clouds_color_storm: Color = Color(0.3, 0.34, 0.37, 1.0):
+    set(v):
+        clouds_color_storm = v
+        _set_shader_param("cloud_storm_color", v)
 @export_subgroup("Shadow", "clouds_shadow")
 @export var clouds_shadow_angular_distance_clear: float = 0.5:
     set(v):
@@ -365,57 +390,53 @@ func _success(x):
     set(v):
         clouds_wind_speed_multiplier = v
         _update_cloud_wind()
-@export var clouds_motion_scale: float = 0.12:
-    set(v):
-        clouds_motion_scale = v
-        _set_shader_param("cloud_motion_scale", v)
+@export var clouds_motion_scale: float = 0.12
+## How fast the clouds billow, in the cloud time the world's seconds advance
 @export var clouds_evolution_speed: float = 0.04
-@export var clouds_evolution_strength: float = 0.18:
+## How far the puffs roll out of a cloud as it billows
+@export_range(0.0, 2.0, 0.001) var clouds_billow_strength: float = 0.4:
     set(v):
-        clouds_evolution_strength = v
-        _set_shader_param("cloud_evolution_strength", v)
-@export var clouds_evolution_scale: float = 0.018:
-    set(v):
-        clouds_evolution_scale = v
-        _set_shader_param("cloud_evolution_scale", v)
-@export var clouds_scroll_a: Vector2 = Vector2(0.0012, 0.00015):
-    set(v):
-        clouds_scroll_a = v
-        _set_shader_param("cloud_scroll_a", v)
-@export var clouds_scroll_b: Vector2 = Vector2(-0.0018, 0.0004):
-    set(v):
-        clouds_scroll_b = v
-        _set_shader_param("cloud_scroll_b", v)
+        clouds_billow_strength = v
+        _set_shader_param("cloud_billow_strength", v)
 @export_subgroup("Size and shape", "clouds")
-@export var clouds_scale_a: Vector2 = Vector2(0.045, 0.055):
+## Size of one tile of the cumulus noise, in kilometres - the larger the bigger the clouds
+@export var clouds_cumulus_scale: float = 9.0:
     set(v):
-        clouds_scale_a = v
-        _set_shader_param("cloud_scale_a", v)
-@export var clouds_scale_b: Vector2 = Vector2(0.082, 0.125):
+        clouds_cumulus_scale = maxf(v, 0.1)
+        _set_shader_param("cloud_cumulus_scale", clouds_cumulus_scale)
+@export var clouds_cirrus_scale: float = 30.0:
     set(v):
-        clouds_scale_b = v
-        _set_shader_param("cloud_scale_b", v)
+        clouds_cirrus_scale = maxf(v, 0.1)
+        _set_shader_param("cloud_cirrus_scale", clouds_cirrus_scale)
+## Puffs per cumulus noise tile
+@export var clouds_detail_scale: float = 3.0:
+    set(v):
+        clouds_detail_scale = v
+        _set_shader_param("cloud_detail_scale", v)
+## Layer altitudes above the observer, in kilometres
+@export var clouds_cumulus_altitude: float = 1.5:
+    set(v):
+        clouds_cumulus_altitude = maxf(v, 0.05)
+        _set_shader_param("cloud_cumulus_altitude", clouds_cumulus_altitude)
+@export var clouds_stratus_altitude: float = 0.9:
+    set(v):
+        clouds_stratus_altitude = maxf(v, 0.05)
+        _set_shader_param("cloud_stratus_altitude", clouds_stratus_altitude)
+@export var clouds_cirrus_altitude: float = 8.0:
+    set(v):
+        clouds_cirrus_altitude = maxf(v, 0.05)
+        _set_shader_param("cloud_cirrus_altitude", clouds_cirrus_altitude)
 @export_subgroup("Advanced", "clouds")
-@export var clouds_plane_height: float = 0.187:
+## Light a cloud swallows on its way through it: higher - darker cores and bases
+@export_range(0.0, 8.0, 0.01) var clouds_absorption: float = 1.6:
     set(v):
-        clouds_plane_height = v
-        _set_shader_param("cloud_plane_height", v)
-@export var clouds_plane_curve: float = 0.595:
+        clouds_absorption = v
+        _set_shader_param("cloud_absorption", v)
+## Distance the clouds fade into the horizon haze over, in kilometres
+@export var clouds_visibility: float = 80.0:
     set(v):
-        clouds_plane_curve = v
-        _set_shader_param("cloud_plane_curve", v)
-@export var clouds_warp_strength: float = 0.053:
-    set(v):
-        clouds_warp_strength = v
-        _set_shader_param("cloud_warp_strength", v)
-@export var clouds_horizon_fade: float = 0.481:
-    set(v):
-        clouds_horizon_fade = v
-        _set_shader_param("cloud_horizon_fade", v)
-@export var clouds_top_fade: float = 0.118:
-    set(v):
-        clouds_top_fade = v
-        _set_shader_param("cloud_top_fade", v)
+        clouds_visibility = maxf(v, 1.0)
+        _set_shader_param("cloud_visibility", clouds_visibility)
 @export var clouds_forward_scatter: float = 1.5:
     set(v):
         clouds_forward_scatter = v
@@ -771,13 +792,50 @@ func _refresh() -> void:
     _success("(Re)Initialized")
 
 
+## How much cumulus (x), stratus (y) and cirrus (z) there is
+func _get_cloud_types() -> Vector3:
+    if not clouds_auto_types:
+        return Vector3(clouds_cumulus, clouds_stratus, clouds_cirrus)
+    var coverage := clouds_coverage
+    var storm := clouds_storminess
+    # Cumulus heap up towards the middle and give way to a stratus overcast near the top, unless a
+    # storm keeps them towering in it. A few cirrus in a fair sky, more ahead of a storm.
+    var stratus := clampf(smoothstep(0.55, 0.95, coverage) + storm * coverage * 0.4, 0.0, 1.0)
+    var cumulus := clampf(
+        coverage * (1.0 - smoothstep(0.7, 1.0, coverage) * 0.6 * (1.0 - storm)) + storm * 0.25, 0.0, 1.0)
+    var cirrus := clampf(
+        0.35 * smoothstep(0.02, 0.2, coverage) * (1.0 - smoothstep(0.5, 0.85, coverage))
+        + storm * 0.4 * (1.0 - stratus), 0.0, 1.0)
+    return Vector3(cumulus, stratus, cirrus)
+
+
+func _apply_cloud_types() -> void:
+    if not _sky_material:
+        return
+    var types := _get_cloud_types()
+    _sky_material.set_shader_parameter("cloud_cumulus", types.x)
+    _sky_material.set_shader_parameter("cloud_stratus", types.y)
+    _sky_material.set_shader_parameter("cloud_cirrus", types.z)
+    _sky_material.set_shader_parameter("cloud_storminess", clouds_storminess)
+
+
+## The share of the sky the clouds cover - cirrus are too thin to count
 func _get_final_cloud_density() -> float:
-    var base_cloud_density := clouds_coverage
-    var current_cloud_overcast_intensity := 0.0
-    var cloud_overcast_mix := clampf(current_cloud_overcast_intensity, 0.0, 1.0)
-    if base_cloud_density <= 0.0001:
-        return 0.0
-    return lerpf(base_cloud_density, maxf(base_cloud_density, 0.88), cloud_overcast_mix)
+    var types := _get_cloud_types()
+    return clampf(1.0 - (1.0 - types.x) * (1.0 - types.y), 0.0, 1.0)
+
+
+func _get_sky_shader() -> Shader:
+    return FILMIC_SKY_HALF_RES_SHADER if clouds_half_resolution else FILMIC_SKY_SHADER
+
+
+## render_mode (the half resolution pass) cannot follow a uniform, so it takes the other shader
+func _apply_sky_shader() -> void:
+    if not _sky_material:
+        return
+    _sky_material.shader = _get_sky_shader()
+    _sync_sky_shader_params()
+    _update_sun_transform()
 
 
 func _apply_cloud_light_response(light: DirectionalLight3D) -> void:
@@ -878,24 +936,7 @@ func _init_sky() -> void:
 
     if not _sky_material:
         _sky_material = ShaderMaterial.new()
-        _sky_material.shader = FILMIC_SKY_SHADER
-
-    if not _cloud_texture_a:
-        _cloud_texture_a = NoiseTexture2D.new()
-        _cloud_texture_a.seamless = true
-        var noise := FastNoiseLite.new()
-        _cloud_texture_a.noise = noise
-
-    if not _cloud_texture_b:
-        _cloud_texture_b = NoiseTexture2D.new()
-        _cloud_texture_b.seamless = true
-        var noise := FastNoiseLite.new()
-        _cloud_texture_b.noise = noise
-
-    _cloud_texture_a.noise.seed = clouds_generator_seed_a
-    _cloud_texture_a.noise.frequency = clouds_generator_frequency_a * 0.01
-    _cloud_texture_b.noise.seed = clouds_generator_seed_b
-    _cloud_texture_b.noise.frequency = clouds_generator_frequency_b * 0.01
+    _sky_material.shader = _get_sky_shader()
 
     _environment.sky.sky_material = _sky_material
 
@@ -985,22 +1026,21 @@ func _sync_sky_shader_params() -> void:
     _sky_material.set_shader_parameter("moon_glow_size", moon_glow_size)
     _sky_material.set_shader_parameter("moon_texture", moon_texture)
 
-    _sky_material.set_shader_parameter("cloud_tex_a", _cloud_texture_a)
-    _sky_material.set_shader_parameter("cloud_tex_b", _cloud_texture_b)
-    _sky_material.set_shader_parameter("cloud_scroll_a", clouds_scroll_a)
-    _sky_material.set_shader_parameter("cloud_scroll_b", clouds_scroll_b)
-    _sky_material.set_shader_parameter("cloud_scale_a", clouds_scale_a)
-    _sky_material.set_shader_parameter("cloud_scale_b", clouds_scale_b)
-    _sky_material.set_shader_parameter("cloud_plane_height", clouds_plane_height)
-    _sky_material.set_shader_parameter("cloud_plane_curve", clouds_plane_curve)
-    _sky_material.set_shader_parameter("cloud_warp_strength", clouds_warp_strength)
-    _sky_material.set_shader_parameter("cloud_coverage", clouds_coverage)
+    _sky_material.set_shader_parameter("cloud_noise", CLOUD_NOISE_TEXTURE)
+    _sky_material.set_shader_parameter("cloud_cumulus_scale", clouds_cumulus_scale)
+    _sky_material.set_shader_parameter("cloud_cirrus_scale", clouds_cirrus_scale)
+    _sky_material.set_shader_parameter("cloud_detail_scale", clouds_detail_scale)
+    _sky_material.set_shader_parameter("cloud_cumulus_altitude", clouds_cumulus_altitude)
+    _sky_material.set_shader_parameter("cloud_stratus_altitude", clouds_stratus_altitude)
+    _sky_material.set_shader_parameter("cloud_cirrus_altitude", clouds_cirrus_altitude)
+    _sky_material.set_shader_parameter("cloud_billow_strength", clouds_billow_strength)
+    _sky_material.set_shader_parameter("cloud_absorption", clouds_absorption)
+    _sky_material.set_shader_parameter("cloud_visibility", clouds_visibility)
     _sky_material.set_shader_parameter("cloud_softness", clouds_softness)
     _sky_material.set_shader_parameter("cloud_opacity", clouds_opacity)
-    _sky_material.set_shader_parameter("cloud_horizon_fade", clouds_horizon_fade)
-    _sky_material.set_shader_parameter("cloud_top_fade", clouds_top_fade)
     _sky_material.set_shader_parameter("cloud_light_color", clouds_color_light)
     _sky_material.set_shader_parameter("cloud_shadow_color", clouds_color_shadow)
+    _sky_material.set_shader_parameter("cloud_storm_color", clouds_color_storm)
     _sky_material.set_shader_parameter("cloud_forward_scatter", clouds_forward_scatter)
     _sky_material.set_shader_parameter("cloud_backscatter", clouds_backscatter)
     _sky_material.set_shader_parameter("sun_cloud_occlusion", clouds_sun_occlusion)
@@ -1008,10 +1048,8 @@ func _sync_sky_shader_params() -> void:
     _sky_material.set_shader_parameter("cloud_time", _get_cloud_time_value())
     _sky_material.set_shader_parameter("cloud_motion_time", _cloud_motion_time)
     _sky_material.set_shader_parameter("cloud_evolution_time", _cloud_evolution_time)
-    _sky_material.set_shader_parameter("cloud_motion_scale", clouds_motion_scale)
-    _sky_material.set_shader_parameter("cloud_evolution_strength", clouds_evolution_strength)
-    _sky_material.set_shader_parameter("cloud_evolution_scale", clouds_evolution_scale)
     _apply_cloud_wind_params()
+    _apply_cloud_types()
 
 func _get_cloud_time_value() -> float:
     return ((float(_rendered_day - 1) * 24.0) + _rendered_time) * clouds_time_scale
@@ -1055,7 +1093,6 @@ func _get_cloud_wind_direction() -> Vector2:
 
 func _apply_cloud_wind_params() -> void:
     _sky_material.set_shader_parameter("cloud_wind_direction", _get_cloud_wind_direction())
-    _sky_material.set_shader_parameter("cloud_wind_speed", _get_cloud_wind_speed())
 
 
 func _update_cloud_wind() -> void:
@@ -1262,7 +1299,6 @@ func _apply_state_params(env: Environment, light: DirectionalLight3D) -> void:
     var current_lightning_flash := clampf(lightning_flash, 0.0, 1.0)
     var current_storm_fog_emission_scale := clampf(storm_fog_emission_scale, 0.0, 1.0)
 
-    var current_cloud_overcast_intensity := 0.0
     var base_fog_density := lerpf(night_fog_density, day_fog_density, _day_blend)
     var base_vol_fog_density := lerpf(night_vol_fog_density, day_vol_fog_density, _day_blend)
 
@@ -1277,20 +1313,21 @@ func _apply_state_params(env: Environment, light: DirectionalLight3D) -> void:
     var current_fog_density := clampf(base_fog_density + fog_density_boost, 0.0, 1.5)
     var current_vol_fog_density := clampf(base_vol_fog_density + current_vol_fog_density_boost, 0.0, 1.0)
 
-    var cloud_mix := clampf(current_cloud_overcast_intensity * 0.8, 0.0, 1.0)
+    # a storm darkens the sky beyond what its cover alone would
+    var cloud_mix := clampf(clouds_storminess * 0.8, 0.0, 1.0)
     var final_cloud_density := _get_final_cloud_density()
     var sky_overcast := clampf(maxf(final_cloud_density, cloud_mix), 0.0, 1.0)
     var overcast_cooling := clampf(sky_overcast * 0.78, 0.0, 1.0)
 
-    _set_shader_param("cloud_coverage", final_cloud_density)
+    _set_shader_param("cloud_flash", current_lightning_flash)
     _set_shader_param("cloud_opacity", lerpf(clouds_opacity, maxf(clouds_opacity, 0.95), clampf(sky_overcast * 0.85, 0.0, 1.0)))
     _set_shader_param("cloud_shadow_color", clouds_color_shadow)
     _set_shader_param("cloud_light_color", clouds_color_light.lerp(Color(0.66, 0.7, 0.78, 1.0), clampf(sky_overcast * 0.35, 0.0, 1.0)))
     _set_shader_param("sun_cloud_occlusion", clampf(clouds_sun_occlusion + sky_overcast * 0.42, 0.0, 0.98))
     _set_shader_param("sky_energy", maxf(0.02, shader_sky_energy * (1.0 - sky_overcast * 0.46) + current_lightning_flash * storm_flash_sky_energy))
     _set_shader_param("night_sky_energy", maxf(0.02, shader_night_sky_energy * (1.0 - sky_overcast * 0.34) + current_lightning_flash * storm_flash_night_sky_energy))
-    # Stars are hidden by cloud coverage too; the shader fades clouds out towards the zenith,
-    # where stars are the brightest, so the cloud layer alone doesn't occlude them.
+    # Stars are dimmed by the cloud coverage as a whole too, haze and thin cloud included, which the
+    # cloud layers alone don't occlude.
     _set_shader_param("stars_energy", maxf(0.0, shader_stars_energy * (1.0 - sky_overcast * 0.98)))
     _set_shader_param("moon_color", moon_color.lerp(Color(0.045, 0.05, 0.06, 1.0), cloud_mix * 0.96))
     _set_shader_param("moon_size", lerpf(moon_size, moon_size * 0.72, cloud_mix * 0.85))
