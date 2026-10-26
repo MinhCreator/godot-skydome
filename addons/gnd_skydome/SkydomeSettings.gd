@@ -9,6 +9,7 @@ const PROPERTIES: Array[StringName] = [
     # performance
     &"shader_high_quality_sky",
     &"clouds_half_resolution",
+    &"clouds_volumetric",
     &"clouds_max_steps",
     &"clouds_detailed_lighting",
     &"clouds_ground_shadows",

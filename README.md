@@ -59,6 +59,7 @@ The cumulus are raymarched, which is most of the cost. The switches, in the Perf
 in the project settings (`gnd_skydome/...`, with `apply_project_settings` on):
 
 * `clouds_half_resolution` - the clouds at half the resolution
+* `clouds_volumetric` - off, the cumulus are a flat layer: far cheaper, flat looking
 * `clouds_max_steps` - the most steps through the cumulus (24 - 128): fewer is cheaper and grainier
 * `clouds_detailed_lighting` - the puffs shade each other; off, only the heaps do
 * `clouds_ground_shadows` - the shadows on the ground

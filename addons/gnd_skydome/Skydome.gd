@@ -92,6 +92,11 @@ func _success(x):
     set(v):
         clouds_half_resolution = v
         _apply_sky_shader()
+## Off - the cumulus are a flat layer shaded as if it had a thickness: far cheaper, flat looking
+@export var clouds_volumetric: bool = true:
+    set(v):
+        clouds_volumetric = v
+        _set_shader_param("cloud_volumetric", v)
 ## The most steps a ray takes through the cumulus: fewer - cheaper, grainier
 @export_range(24, 128) var clouds_max_steps: int = 128:
     set(v):
@@ -1063,6 +1068,7 @@ func _sync_sky_shader_params() -> void:
     _sky_material.set_shader_parameter("rainbow_intensity", rainbow_intensity)
     _sky_material.set_shader_parameter("rainbow_secondary_intensity", rainbow_secondary_intensity)
     _sky_material.set_shader_parameter("high_quality_sky", shader_high_quality_sky)
+    _sky_material.set_shader_parameter("cloud_volumetric", clouds_volumetric)
     _sky_material.set_shader_parameter("cloud_max_steps", clouds_max_steps)
     _sky_material.set_shader_parameter("cloud_detailed_lighting", clouds_detailed_lighting)
     _sky_material.set_shader_parameter("cloud_origin_km", _cloud_origin_km)

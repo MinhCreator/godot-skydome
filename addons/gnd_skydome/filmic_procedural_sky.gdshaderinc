@@ -136,6 +136,8 @@ uniform vec2 cloud_origin_km = vec2(0.0);
 // Quality: the most steps through the cumulus, and whether its puffs shade each other
 uniform int cloud_max_steps = 128;
 uniform bool cloud_detailed_lighting = true;
+// Off - the cumulus are a flat layer, far cheaper
+uniform bool cloud_volumetric = true;
 
 const float ASTRONOMICAL_UNIT_KM = 149597870.7;
 const float SOLAR_RADIUS_KM = 695700.0;
@@ -451,6 +453,90 @@ vec4 cumulus_layer(vec3 dir, CloudLight light, out float dist) {
 	return alpha > 0.0001 ? vec4(color / alpha, alpha) : vec4(0.0);
 }
 
+// The cheap cumulus (cloud_volumetric off): a flat layer shaded as if it had a thickness, heaps
+// eroded into puffs, which roll out of the cloud as it billows
+vec4 cumulus_flat_layer(vec3 dir, CloudLight light, out float dist) {
+	float storm = cloud_storminess;
+	dist = cloud_layer_distance(dir, cloud_cumulus_altitude);
+	float scale = cloud_cumulus_scale * (1.0 + storm * 0.8);
+	vec2 uv = (dir.xz * dist - cloud_wind_offset_km(1.0)) / scale;
+	vec2 uv_dx = dFdx(uv);
+	vec2 uv_dy = dFdy(uv);
+	vec4 noise = texture(cloud_noise, uv);
+	// the weather drifts slower than the clouds, which grow and thin out as they pass through it
+	float weather = texture(cloud_noise, (dir.xz * dist - cloud_wind_offset_km(0.6)) / (scale * 6.7) + vec2(0.37, 0.11)).b;
+	float coverage = saturate(cloud_cumulus * mix(0.45, 1.5, weather) + storm * 0.15);
+	float body = cumulus_body(noise.r, coverage);
+	if (body <= 0.0) {
+		return vec4(0.0);
+	}
+
+	// Billowing: two copies of the puffs flow out of the cloud's core (down the billow's slope,
+	// swirling to the side) and take turns, each fading out before it jumps back
+	float h = 0.015;
+	vec2 slope = vec2(
+		textureGrad(cloud_noise, uv + vec2(h, 0.0), uv_dx, uv_dy).r,
+		textureGrad(cloud_noise, uv + vec2(0.0, h), uv_dx, uv_dy).r
+	) - noise.r;
+	// not normalised: a direction that turned on the spot where the billow is flat tore the puffs
+	// into streaks
+	vec2 outward = -slope / 0.06;
+	outward /= max(1.0, length(outward));
+	vec2 flow = (outward + vec2(-outward.y, outward.x) * (noise.a - 0.5)) * cloud_billow_strength;
+	float billow_time = cloud_evolution_time * CLOUD_BILLOW_RATE + noise.a;
+	float phase0 = fract(billow_time);
+	float phase1 = fract(billow_time + 0.5);
+	vec2 puff_uv = uv * cloud_detail_scale;
+	vec2 puff_dx = uv_dx * cloud_detail_scale;
+	vec2 puff_dy = uv_dy * cloud_detail_scale;
+	float puffs0 = textureGrad(cloud_noise, puff_uv - flow * phase0 * CLOUD_BILLOW_TRAVEL, puff_dx, puff_dy).g;
+	float puffs1 = textureGrad(cloud_noise, puff_uv - flow * phase1 * CLOUD_BILLOW_TRAVEL + vec2(0.5), puff_dx, puff_dy).g;
+	float puffs = mix(puffs0, puffs1, abs(1.0 - 2.0 * phase0));
+
+	float erosion = mix(0.55, 0.3, storm);
+	float density = remap_saturate(body, (1.0 - puffs) * erosion, 1.0);
+	if (density <= 0.0) {
+		return vec4(0.0);
+	}
+
+	// Light through the cloud: the run of the light across the layer's thickness, sampled twice
+	float thickness_km = mix(0.8, 4.0, storm);
+	float horizontal = length(light.dir.xz);
+	vec2 towards_light = horizontal > 0.001 ? light.dir.xz / horizontal : vec2(0.0);
+	float reach_km = min(thickness_km * horizontal / max(light.dir.y, 0.08), 6.0);
+	vec2 light_uv = towards_light * reach_km / scale;
+	float near = cumulus_body(textureGrad(cloud_noise, uv + light_uv * 0.3, uv_dx, uv_dy).r, coverage);
+	float far = cumulus_body(textureGrad(cloud_noise, uv + light_uv, uv_dx, uv_dy).r, coverage);
+	float optical_depth = (density * 0.6 + near * 0.8 + far * 0.6) * cloud_absorption * thickness_km;
+	// multiple scattering keeps a thick cloud from turning black
+	float transmittance = max(exp(-optical_depth), exp(-optical_depth * 0.25) * 0.5);
+	// overhead it is the base that shows, towards the horizon more of the lit sides and tops
+	float side = 1.0 - saturate(dir.y * 1.5);
+	transmittance = mix(transmittance, sqrt(transmittance), side);
+
+	float cos_theta = dot(dir, light.dir);
+	// on the thin edges, but not on the thinnest, which drew a white outline round the cloud
+	float silver_lining = pow(saturate(cos_theta), 6.0) * cloud_forward_scatter * exp(-density * 2.5) * 1.5
+		* smoothstep(0.0, 0.35, density);
+	float back = saturate(-cos_theta) * cloud_backscatter;
+	// the puffs bulge: lighter on their crowns, darker in the folds between them
+	float bulge = mix(0.8, 1.1, puffs);
+	vec3 lit = light.color * (transmittance * (1.0 + back) * 1.6 * bulge + silver_lining);
+
+	// The edge of a heap nearer the observer shows its base, the far one its sunlit top: where the
+	// billow rises along the view, a darker underside
+	vec2 view_xz = dir.xz / max(length(dir.xz), 0.001);
+	float underside = clamp(dot(outward, -view_xz), -1.0, 1.0) * side;
+	lit *= 1.0 - underside * 0.35;
+	// seen from below, the thicker the cloud the darker its base
+	vec3 ambient = light.ambient * mix(1.15, 0.6, density * (1.0 - side * 0.5)) * bulge * (1.0 - underside * 0.2);
+	ambient = mix(ambient, cloud_storm_color * dot(light.ambient, vec3(0.333)) * 1.2, storm * density);
+	vec3 color = (ambient + lit) * mix(1.0, 0.45, storm * density);
+	color += cloud_flash_light(density, weather);
+	float alpha = 1.0 - exp(-density / max(cloud_softness, 0.02));
+	return vec4(color, alpha);
+}
+
 // Stratus, a grey sheet with soft folds; a storm makes it heavy, dark and lumpy
 vec4 stratus_layer(vec3 dir, CloudLight light, out float dist) {
 	float storm = cloud_storminess;
@@ -505,7 +591,7 @@ vec4 clouds(vec3 dir, float day_blend, float sunset_blend) {
 		result = cloud_over(result, cloud_aerial(cirrus, dist, light.haze));
 	}
 	if (cloud_cumulus > 0.001 || cloud_storminess > 0.001) {
-		vec4 cumulus = cumulus_layer(dir, light, dist);
+		vec4 cumulus = cloud_volumetric ? cumulus_layer(dir, light, dist) : cumulus_flat_layer(dir, light, dist);
 		result = cloud_over(result, cloud_aerial(cumulus, dist, light.haze));
 	}
 	if (cloud_stratus > 0.001) {
